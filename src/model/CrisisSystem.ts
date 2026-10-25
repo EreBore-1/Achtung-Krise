@@ -45,7 +45,6 @@ export function startInitialCrisis(grid: HexGrid, scenario: Scenario): Tile | un
   const possible = grid.all().filter((t) => canStartOn(t, crisis));
   const preferred = possible.filter((t) => !isNearSettlement(grid, t));
 
-  // Falls kein Feld weit genug weg ist, notfalls irgendein passendes Feld nehmen
   const candidates = preferred.length > 0 ? preferred : possible;
   const tile = shuffle(candidates)[0];
   if (tile) setCrisis(tile, crisis);
@@ -67,19 +66,20 @@ function canSpreadTo(grid: HexGrid, target: Tile, crisis: CrisisType): boolean {
 }
 
 /**
- * Regel: Die Krise breitet sich mit jedem Zyklus aus.
- * Alle Krisenfelder breiten sich "gleichzeitig" aus. Neue Felder breiten sich
- * also erst am nächsten Tag weiter aus.
+ * Regel: Die Krise breitet sich mit der Zeit aus.
+ * Die übergebenen Felder greifen auf je CONFIG.spread.perTile Nachbarfelder über.
+ * Gibt alle Felder zurück, deren Krise sich dadurch geändert hat.
  */
-export function spreadCrises(grid: HexGrid): void {
-  const sources = grid.all().filter((t) => t.crisis !== null);
+export function spreadFrom(grid: HexGrid, sources: Tile[]): Tile[] {
   const newFloods = new Set<Tile>();
   const newFires = new Set<Tile>();
 
   for (const source of sources) {
-    const crisis = source.crisis!;
+    const crisis = source.crisis;
+    if (!crisis) continue;
+
     const options = grid.neighbors(source).filter((n) => canSpreadTo(grid, n, crisis));
-    const targets = shuffle(options).slice(0, CONFIG.spreadPerTile);
+    const targets = shuffle(options).slice(0, CONFIG.spread.perTile);
 
     for (const target of targets) {
       if (crisis === 'waldbrand') newFires.add(target);
@@ -87,18 +87,22 @@ export function spreadCrises(grid: HexGrid): void {
     }
   }
 
+  const changed: Tile[] = [];
+
   // Wasser zuerst: Regel "Felder mit einem Waldbrand können von einem Hochwasser gelöscht werden"
   for (const tile of newFloods) {
     setCrisis(tile, 'ueberschwemmung');
+    changed.push(tile);
   }
 
   for (const tile of newFires) {
-    if (tile.crisis === null) setCrisis(tile, 'waldbrand');
+    if (tile.crisis === null) {
+      setCrisis(tile, 'waldbrand');
+      changed.push(tile);
+    }
   }
-}
 
-export function crisisCount(grid: HexGrid): number {
-  return grid.all().filter((t) => t.crisis !== null).length;
+  return changed;
 }
 
 /** Regel: Einschübe lösen eine neue Krise aus (an einem zufälligen erlaubten Feld) */
@@ -107,4 +111,8 @@ export function startRandomCrisis(grid: HexGrid, crisis: CrisisType): Tile | und
   const tile = shuffle(candidates)[0];
   if (tile) setCrisis(tile, crisis);
   return tile;
+}
+
+export function crisisCount(grid: HexGrid): number {
+  return grid.all().filter((t) => t.crisis !== null).length;
 }

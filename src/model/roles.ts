@@ -14,7 +14,8 @@ export interface RoleInfo {
 const speedPercent = Math.round((CONFIG.units.coordinationSpeed - 1) * 100);
 const bonusPercent = Math.round(CONFIG.abilities.informThresholdBonus * 100);
 const reinforcement = CONFIG.abilities.reinforcementAmount;
-const uses = CONFIG.abilities.usesPerWorkPhase;
+const cooldown = CONFIG.abilities.cooldownHours;
+const coordinationHours = CONFIG.units.coordinationHours;
 
 export const ROLES: Record<RoleId, RoleInfo> = {
   stabsleitung: {
@@ -24,7 +25,7 @@ export const ROLES: Record<RoleId, RoleInfo> = {
     abilityName: 'Verstärkung anfordern',
     abilityDescription:
       `Tauscht eine eigene Meldung gegen +${reinforcement} Gemeinschafts-Ressourcen. ` +
-      `Die Meldung ist danach weg. ${uses}x pro Arbeitsphase. ` +
+      `Die Meldung ist danach weg. Abklingzeit ${cooldown} Std. ` +
       `Sonderrecht: Kann die Besprechung beenden.`,
     abilityReady: true,
   },
@@ -35,7 +36,7 @@ export const ROLES: Record<RoleId, RoleInfo> = {
     abilityName: 'Bevölkerung informieren',
     abilityDescription:
       `Die Niederlage tritt erst bei ${bonusPercent} % mehr Krisenfeldern ein. ` +
-      `Nutzbar ${uses}x pro Arbeitsphase.`,
+      `Abklingzeit ${cooldown} Std.`,
     abilityReady: true,
   },
   einsatzleitung: {
@@ -44,8 +45,8 @@ export const ROLES: Record<RoleId, RoleInfo> = {
     color: 0x22d3ee,
     abilityName: 'Koordination',
     abilityDescription:
-      `Verbindungsperson. Alle Einheiten auf einem gewählten Feld arbeiten bis zum Ende ` +
-      `der Arbeitsphase ${speedPercent} % schneller. Nutzbar ${uses}x pro Arbeitsphase.`,
+      `Verbindungsperson. Alle Einheiten auf einem gewählten Feld arbeiten ` +
+      `${coordinationHours} Std. lang ${speedPercent} % schneller. Abklingzeit ${cooldown} Std.`,
     abilityReady: true,
   },
 };

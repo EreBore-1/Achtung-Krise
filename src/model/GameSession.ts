@@ -1,6 +1,6 @@
 import { CONFIG } from '../config';
 import { generateMap } from './MapGenerator';
-import { clearCrisis, crisisCount, spreadCrises, startInitialCrisis, startRandomCrisis } from './CrisisSystem';
+import { clearCrisis, crisisCount, spreadFrom, startInitialCrisis, startRandomCrisis } from './CrisisSystem';
 import type { HexGrid } from './HexGrid';
 import { CRISIS_NAMES, citizenReports, situationReport, unitReports, type InfoDraft } from './InfoSystem';
 import { ROLES, ROLE_ORDER } from './roles';
@@ -22,24 +22,44 @@ export type ProcessingStatus =
 
 type EventKind = 'notruf' | 'material' | 'ausfall';
 
+const HOURS_PER_DAY = 24;
+
+/** Uhrzeit in 10-Minuten-Schritten, z. B. "06:30 Uhr" */
+export function formatClock(hours: number): string {
+  const inDay = ((hours % HOURS_PER_DAY) + HOURS_PER_DAY) % HOURS_PER_DAY;
+  const h = Math.floor(inDay);
+  const m = Math.floor(((inDay - h) * 60) / 10) * 10;
+  return `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')} Uhr`;
+}
+
+/** Tag und Uhrzeit, z. B. "Tag 2, 06:30 Uhr" */
+export function formatGameTime(hours: number): string {
+  return `Tag ${Math.floor(hours / HOURS_PER_DAY) + 1}, ${formatClock(hours)}`;
+}
+
 /**
- * Steuert den Spielablauf: Tage, Phasen, Timer, Einheiten, Ressourcen, Fähigkeiten,
- * Informationen, Einschübe, Sieg und Niederlage. Enthält bewusst keinen Phaser-Code.
+ * Steuert den Spielablauf in Echtzeit: Spieluhr, Besprechungen (Pause), Ausbreitung,
+ * Einheiten, Ressourcen, Fähigkeiten, Informationen, Einschübe, Sieg und Niederlage.
+ * Enthält bewusst keinen Phaser-Code.
  */
 export class GameSession {
   readonly grid: HexGrid;
   readonly scenario: Scenario;
   readonly units: Unit[] = [];
 
+  /** Vergangene Spielstunden seit Spielbeginn (0 = Tag 1, 00:00 Uhr) */
+  hours = 0;
   day = 1;
-  phase: Phase = 'besprechung';
-  timeLeftMs = 0;
+  phase: Phase = 'arbeit';
+  /** Restzeit der laufenden Besprechung in echten Millisekunden */
+  briefingLeftMs = 0;
   result: GameResult | null = null;
 
   /** Regel: Allen Spielenden steht ein gemeinsamer Ressourcenpool zur Verfügung */
   resources: number;
-  /** Menge des Nachschubs, der heute eingetroffen ist (0 = keiner) */
+  /** Was heute um 0:00 Uhr passiert ist (für Hinweise in der Oberfläche) */
   resuppliedToday = 0;
+  unlockedToday = 0;
 
   /** Alle Meldungen. Jede Meldung ist nur für eine Rolle sichtbar */
   readonly messages: InfoMessage[] = [];
@@ -47,23 +67,27 @@ export class GameSession {
   /** Zählt die Einschübe, damit die Oberfläche neue erkennen kann */
   eventCount = 0;
   lastEventRole: RoleId | null = null;
-  /** Restzeit der Arbeitsphase, bei der ein Einschub eintritt (null = heute keiner) */
-  private eventAtMs: number | null = null;
+  /** Spielstunde, zu der heute ein Einschub eintritt (null = heute keiner) */
+  private eventAtHour: number | null = null;
+  /** Spielstunde der letzten Besprechung */
+  private lastBriefingAt = -Infinity;
 
-  /** Lagebild: Krisen, die am Ende der letzten Arbeitsphase bekannt waren */
+  /** Stand der Krisen am Ende der letzten Besprechung */
   private knownCrises = new Map<Tile, CrisisType>();
   /** Bearbeitungsfortschritt je Krisenfeld (0 bis 1) */
   private progress = new Map<Tile, number>();
+  /** Ausbreitungsfortschritt je Krisenfeld (0 bis 1) */
+  private spreadProgress = new Map<Tile, number>();
   /** Felder, deren Bearbeitung bereits bezahlt wurde */
   private paid = new Set<Tile>();
   /** Rollen, die dem Ende der Besprechung zugestimmt haben */
   private agreed = new Set<RoleId>();
-  /** Wie oft jede Rolle ihre Fähigkeit in dieser Arbeitsphase genutzt hat */
-  private abilityUses = new Map<RoleId, number>();
+  /** Ab welcher Spielstunde die Fähigkeit einer Rolle wieder bereit ist */
+  private abilityReadyAt = new Map<RoleId, number>();
   /** Zusätzlicher Anteil bis zur Niederlage durch "Bevölkerung informieren" */
   private thresholdBonus = 0;
   private listeners: Array<() => void> = [];
-  /** Lagebildkarte: höchstens eine Markierung pro Feld, bleibt über die Tage erhalten */
+  /** Lagebildkarte: höchstens eine Markierung pro Feld, bleibt erhalten */
   private markers = new Map<Tile, Marker>();
   /** Gemeinsame Checkliste aller Rollen */
   readonly checklist: ChecklistItem[] = [];
@@ -76,14 +100,26 @@ export class GameSession {
     this.resources = CONFIG.resources.startPerPlayer * ROLE_ORDER.length;
     startInitialCrisis(this.grid, scenario);
     this.createUnits();
-    this.startBriefing();
+    this.planEvent();
+    if (CONFIG.briefing.startWithBriefing) this.beginBriefing();
   }
 
-  /** Regel: Allen Spielenden stehen drei Einheiten zur Verfügung */
+  /** Regel: Allen Spielenden stehen drei Einheiten zur Verfügung (nach und nach freigeschaltet) */
   private createUnits(): void {
+    const unlock = CONFIG.units.unlockHours;
     for (const role of ROLE_ORDER) {
       for (let number = 1; number <= CONFIG.units.perRole; number++) {
-        this.units.push({ id: `${role}-${number}`, role, number, tile: null, coordinated: false, disabled: false });
+        this.units.push({
+          id: `${role}-${number}`,
+          role,
+          number,
+          tile: null,
+          availableAt: unlock[Math.min(number - 1, unlock.length - 1)] ?? 0,
+          coordinated: false,
+          coordinatedUntil: 0,
+          disabled: false,
+          disabledUntil: 0,
+        });
       }
     }
   }
@@ -100,29 +136,167 @@ export class GameSession {
     for (const listener of this.listeners) listener();
   }
 
-  /** Wird jeden Frame mit der vergangenen Zeit aufgerufen */
+  // ─── Zeit ─────────────────────────────────────────────────────
+
+  /** Wird jeden Frame mit der vergangenen echten Zeit aufgerufen */
   update(deltaMs: number): void {
-    if (this.phase === 'ende') return;
-    if (this.phase === 'arbeit') this.processCrises(deltaMs);
-    //if (this.phase === 'ende') return; // Die Bearbeitung kann das Spiel beendet haben
-
-    this.timeLeftMs -= deltaMs;
-
-    if (this.phase === 'arbeit' && this.eventAtMs !== null && this.timeLeftMs <= this.eventAtMs) {
-      this.eventAtMs = null;
-      this.triggerEvent();
+    if (this.phase === 'besprechung') {
+      // Spielzeit steht still, nur der Besprechungs-Timer läuft
+      this.briefingLeftMs -= deltaMs;
+      if (this.briefingLeftMs <= 0) this.finishBriefing();
+      return;
     }
-
-    if (this.timeLeftMs <= 0) this.nextPhase();
+    if (this.phase !== 'arbeit') return;
+    this.advance(deltaMs / 1000 / CONFIG.time.secondsPerHour);
   }
 
-  /** Beendet die aktuelle Phase sofort (Timer abgelaufen oder Test-Taste) */
-  nextPhase(): void {
-    if (this.phase === 'besprechung') this.startWork();
-    else if (this.phase === 'arbeit') this.endWork();
+  /** Taste N (Test): Besprechung beenden bzw. Spielzeit vorspulen */
+  skipForward(): void {
+    if (this.phase === 'besprechung') this.finishBriefing();
+    else if (this.phase === 'arbeit') this.advance(CONFIG.time.testSkipHours);
+  }
+
+  private dayStartHour(day: number): number {
+    return (day - 1) * HOURS_PER_DAY;
+  }
+
+  /** Lässt die Spielzeit in kleinen Schritten laufen, damit nichts übersprungen wird */
+  private advance(hours: number): void {
+    let remaining = hours;
+    while (remaining > 1e-9 && this.phase === 'arbeit') {
+      const nextDay = this.dayStartHour(this.day + 1);
+      const step = Math.min(remaining, 0.25, nextDay - this.hours);
+      this.tick(step);
+      remaining -= step;
+
+      if (this.phase === 'arbeit' && this.hours >= nextDay - 1e-9) {
+        this.hours = nextDay;
+        this.startNewDay();
+      }
+    }
+  }
+
+  private tick(dh: number): void {
+    const before = this.hours;
+    this.hours += dh;
+
+    this.processCrises(dh);
+    if (this.phase !== 'arbeit') return;
+
+    this.advanceSpread(dh);
+    if (this.phase !== 'arbeit') return;
+
+    this.expireEffects(before);
+
+    // Regel: Es können Einschübe auftreten
+    if (this.eventAtHour !== null && this.hours >= this.eventAtHour) {
+      this.eventAtHour = null;
+      this.triggerEvent();
+    }
+  }
+
+  /** Koordination, Ausfälle und Abklingzeiten laufen ab */
+  private expireEffects(before: number): void {
+    let changed = false;
+    for (const unit of this.units) {
+      if (unit.coordinated && this.hours >= unit.coordinatedUntil) {
+        unit.coordinated = false;
+        changed = true;
+      }
+      if (unit.disabled && this.hours >= unit.disabledUntil) {
+        unit.disabled = false;
+        changed = true;
+      }
+    }
+    for (const readyAt of this.abilityReadyAt.values()) {
+      if (readyAt > before && readyAt <= this.hours) changed = true;
+    }
+    if (changed) this.emit();
+  }
+
+  /** Tageswechsel um 0:00 Uhr: Spielende, Nachschub, neue Einheiten, Einschub planen */
+  private startNewDay(): void {
+    // Regel: Das Spiel ist gewonnen, wenn der vorgegebene Tag erreicht wurde
+    if (this.day >= CONFIG.maxDays) {
+      this.finish(this.isLost() ? 'verloren' : 'gewonnen');
+      return;
+    }
+
+    this.day++;
+
+    this.resuppliedToday = 0;
+    if (this.day % CONFIG.resources.resupplyEveryDays === 0) {
+      this.resources += CONFIG.resources.resupplyAmount;
+      this.resuppliedToday = CONFIG.resources.resupplyAmount;
+    }
+
+    this.unlockedToday = this.units.filter((u) => Math.abs(u.availableAt - this.hours) < 1e-6).length;
+
+    this.planEvent();
+    this.emit();
+  }
+
+  /** Würfelt aus, ob und wann heute ein Einschub kommt */
+  private planEvent(): void {
+    this.eventAtHour = null;
+    if (Math.random() >= CONFIG.events.chancePerDay) return;
+    const { earliest, latest } = CONFIG.events;
+    const share = earliest + Math.random() * (latest - earliest);
+    this.eventAtHour = this.dayStartHour(this.day) + HOURS_PER_DAY * share;
+  }
+
+  private finish(result: GameResult): void {
+    this.result = result;
+    this.phase = 'ende';
+    this.emit();
+  }
+
+  /** An welchem Tag kommt der nächste Nachschub? */
+  nextResupplyDay(): number {
+    const every = CONFIG.resources.resupplyEveryDays;
+    return Math.floor(this.day / every) * every + every;
   }
 
   // ─── Besprechung ──────────────────────────────────────────────
+
+  nextBriefingAt(): number {
+    return this.lastBriefingAt + CONFIG.briefing.cooldownHours;
+  }
+
+  canStartBriefing(): ActionError {
+    if (this.phase === 'besprechung') return 'Es läuft bereits eine Besprechung.';
+    if (this.phase !== 'arbeit') return 'Das Spiel ist beendet.';
+    if (this.hours < this.nextBriefingAt()) {
+      return `Die nächste Besprechung ist erst ab ${formatGameTime(this.nextBriefingAt())} möglich.`;
+    }
+    return null;
+  }
+
+  /** Regel: Eine Besprechung hält die Zeit an, höchstens einmal pro 24 Spielstunden */
+  startBriefing(): ActionError {
+    const error = this.canStartBriefing();
+    if (error) return error;
+    this.beginBriefing();
+    return null;
+  }
+
+  private beginBriefing(): void {
+    this.phase = 'besprechung';
+    this.briefingLeftMs = CONFIG.briefing.seconds * 1000;
+    this.lastBriefingAt = this.hours;
+    this.agreed.clear();
+    this.addMessages(this.briefingInfo());
+    this.emit();
+  }
+
+  private finishBriefing(): void {
+    if (this.phase !== 'besprechung') return;
+    this.rememberSituation();
+    this.phase = 'arbeit';
+    this.briefingLeftMs = 0;
+    this.agreed.clear();
+    this.emit();
+  }
 
   /** Regel: Die Besprechung endet, wenn alle Spielenden zustimmen */
   toggleAgreement(role: RoleId): void {
@@ -131,7 +305,7 @@ export class GameSession {
     if (this.agreed.has(role)) this.agreed.delete(role);
     else this.agreed.add(role);
 
-    if (this.agreed.size === ROLE_ORDER.length) this.startWork();
+    if (this.agreed.size === ROLE_ORDER.length) this.finishBriefing();
     else this.emit();
   }
 
@@ -146,79 +320,8 @@ export class GameSession {
   /** Regel: Die Stabsleitung kann die Besprechung beenden */
   endBriefing(role: RoleId): ActionError {
     if (role !== 'stabsleitung') return 'Nur die Stabsleitung kann die Besprechung beenden.';
-    if (this.phase === 'besprechung') this.startWork();
+    this.finishBriefing();
     return null;
-  }
-
-  // ─── Phasenwechsel ────────────────────────────────────────────
-
-  private startBriefing(): void {
-    this.phase = 'besprechung';
-    this.timeLeftMs = CONFIG.phases.briefingSeconds * 1000;
-    this.agreed.clear();
-    this.addMessages(this.briefingInfo());
-    this.emit();
-  }
-
-  /** Regel: Zu Beginn der Arbeitsphase sehen alle den tatsächlichen Zustand */
-  private startWork(): void {
-    const workMs = CONFIG.phases.workSeconds * 1000;
-    this.phase = 'arbeit';
-    this.timeLeftMs = workMs;
-    this.abilityUses.clear();
-
-    // Regel: Während einer Arbeitsphase können Einschübe auftreten
-    this.eventAtMs = null;
-    if (Math.random() < CONFIG.events.chancePerWorkPhase) {
-      const { earliest, latest } = CONFIG.events;
-      const share = earliest + Math.random() * (latest - earliest);
-      this.eventAtMs = workMs * (1 - share);
-    }
-
-    this.emit();
-  }
-
-  private endWork(): void {
-    for (const unit of this.units) {
-      unit.coordinated = false;
-      unit.disabled = false;
-    }
-    this.eventAtMs = null;
-    this.rememberSituation();
-
-    if (this.isLost()) this.finish('verloren');
-    else if (crisisCount(this.grid) === 0) this.finish('gewonnen');
-    else if (this.day >= CONFIG.maxDays) this.finish('gewonnen');
-    else this.startNewDay();
-  }
-
-  /** Regel: Zu Beginn jedes Tages wird der Zustand der Krisenfelder aktualisiert */
-  private startNewDay(): void {
-    this.day++;
-    spreadCrises(this.grid);
-
-    // Nachschub jeden x-ten Tag
-    this.resuppliedToday = 0;
-    if (this.day % CONFIG.resources.resupplyEveryDays === 0) {
-      this.resources += CONFIG.resources.resupplyAmount;
-      this.resuppliedToday = CONFIG.resources.resupplyAmount;
-    }
-
-    if (this.isLost()) this.finish('verloren');
-    else this.startBriefing();
-  }
-
-  private finish(result: GameResult): void {
-    this.result = result;
-    this.phase = 'ende';
-    this.timeLeftMs = 0;
-    this.emit();
-  }
-
-  /** An welchem Tag kommt der nächste Nachschub? */
-  nextResupplyDay(): number {
-    const every = CONFIG.resources.resupplyEveryDays;
-    return Math.floor(this.day / every) * every + every;
   }
 
   // ─── Lagebild ─────────────────────────────────────────────────
@@ -230,9 +333,8 @@ export class GameSession {
     }
   }
 
-  /** Welche Krise sehen die Spielenden gerade auf diesem Feld? */
+  /** Welche Krise sehen die Spielenden auf diesem Feld? (Schritt b: verzögerte Sicht) */
   visibleCrisis(tile: Tile): CrisisType | null {
-    if (this.phase === 'besprechung') return this.knownCrises.get(tile) ?? null;
     return tile.crisis;
   }
 
@@ -242,11 +344,7 @@ export class GameSession {
 
   // ─── Informationen ────────────────────────────────────────────
 
-  /**
-   * Regel: Alle Spielenden erhalten unterschiedliche, rollenabhängige Informationen.
-   * Regel: Spieler erhalten während des Spiels zusätzliche Informationen zur Lage.
-   * Gemeldet werden die Krisenfelder, die seit dem letzten Lagebild neu sind.
-   */
+  /** Gemeldet werden die Krisenfelder, die seit der letzten Besprechung neu sind */
   private briefingInfo(): InfoDraft[] {
     const hidden = this.grid.all().filter((t) => t.crisis !== null && this.knownCrises.get(t) !== t.crisis);
     return [
@@ -258,7 +356,7 @@ export class GameSession {
 
   private addMessages(drafts: InfoDraft[]): void {
     for (const draft of drafts) {
-      this.messages.push({ ...draft, id: this.nextMessageId++, day: this.day, phase: this.phase });
+      this.messages.push({ ...draft, id: this.nextMessageId++, hours: this.hours });
     }
   }
 
@@ -271,7 +369,6 @@ export class GameSession {
 
   /** Regel: Einschübe lösen eine neue Krise aus */
   private triggerEvent(): void {
-    // Zufällige Krisenart. Falls dafür kein Feld frei ist, die andere probieren
     const order: CrisisType[] =
       Math.random() < 0.5 ? ['waldbrand', 'ueberschwemmung'] : ['ueberschwemmung', 'waldbrand'];
     let tile: Tile | undefined;
@@ -302,12 +399,13 @@ export class GameSession {
     } else if (kind === 'ausfall') {
       const unit = deployed[Math.floor(Math.random() * deployed.length)];
       unit.disabled = true;
+      unit.disabledUntil = this.hours + CONFIG.events.outageHours;
       unit.coordinated = false;
       draft = {
         role: 'einsatzleitung',
         source: 'einschub',
         title: 'Einschub: Einheit fällt aus',
-        text: `${ROLES[unit.role].name} ${unit.number} ist bis zum Ende der Arbeitsphase nicht einsatzfähig. ${where}`,
+        text: `${ROLES[unit.role].name} ${unit.number} ist für ${CONFIG.events.outageHours} Std. nicht einsatzfähig. ${where}`,
         tile: tile ?? null,
       };
     } else {
@@ -323,7 +421,9 @@ export class GameSession {
     this.addMessages([draft]);
     this.eventCount++;
     this.lastEventRole = draft.role;
-    this.emit();
+
+    if (this.isLost()) this.finish('verloren');
+    else this.emit();
   }
 
   // ─── Einheiten ────────────────────────────────────────────────
@@ -341,15 +441,20 @@ export class GameSession {
     return this.unitsOn(tile).filter((u) => !u.disabled);
   }
 
+  /** Ist die Einheit bereits freigeschaltet? */
+  isUnitAvailable(unit: Unit): boolean {
+    return this.hours >= unit.availableAt - 1e-6;
+  }
+
   /**
    * Regel: Einheiten können sich über die gesamte Karte bewegen.
    * Regel: Das Bewegen von Einheiten kostet eine Gemeinschafts-Ressource.
-   * Regel: Alle Spielaktionen können nur während der Arbeitsphase ausgeführt werden.
    */
   moveUnit(unit: Unit, actingRole: RoleId, target: Tile): ActionError {
-    if (this.phase !== 'arbeit') return 'Einheiten können nur in der Arbeitsphase bewegt werden.';
+    if (this.phase !== 'arbeit') return 'Einheiten können erst nach der Besprechung bewegt werden.';
     if (unit.role !== actingRole) return 'Du kannst nur Einheiten deiner eigenen Rolle bewegen.';
-    if (unit.disabled) return 'Diese Einheit ist bis zum Ende der Arbeitsphase ausgefallen.';
+    if (!this.isUnitAvailable(unit)) return `Diese Einheit ist erst ab ${formatGameTime(unit.availableAt)} verfügbar.`;
+    if (unit.disabled) return 'Diese Einheit ist ausgefallen.';
     if (unit.tile === target) return 'Die Einheit steht bereits auf diesem Feld.';
 
     const cost = CONFIG.resources.moveCost;
@@ -387,15 +492,11 @@ export class GameSession {
     return 'laeuft';
   }
 
-  private processingDurationMs(): number {
-    return CONFIG.phases.workSeconds * CONFIG.units.processingShare * 1000;
-  }
-
   /**
    * Regel: Einheiten verbrauchen eine Gemeinschafts-Ressource zur Bearbeitung (einmalig beim Start).
    * Regel: Wurde ein Krisenfeld bearbeitet, wechselt der Zustand zu "Normal".
    */
-  private processCrises(deltaMs: number): void {
+  private processCrises(dh: number): void {
     const occupiedTiles = new Set(this.units.filter((u) => u.tile).map((u) => u.tile!));
     let changed = false;
     let resolvedAny = false;
@@ -403,7 +504,6 @@ export class GameSession {
     for (const tile of occupiedTiles) {
       if (this.processingStatus(tile) !== 'laeuft') continue;
 
-      // Bearbeitung startet: einmalig bezahlen
       if (!this.paid.has(tile)) {
         this.resources -= CONFIG.resources.processingCost;
         this.paid.add(tile);
@@ -412,12 +512,13 @@ export class GameSession {
 
       const coordinated = this.activeUnitsOn(tile).some((u) => u.coordinated);
       const speed = coordinated ? CONFIG.units.coordinationSpeed : 1;
-      const value = this.progressOf(tile) + (deltaMs * speed) / this.processingDurationMs();
+      const value = this.progressOf(tile) + (dh * speed) / CONFIG.units.processingHours;
 
       if (value >= 1) {
         clearCrisis(tile);
         this.progress.delete(tile);
         this.paid.delete(tile);
+        this.spreadProgress.delete(tile);
         changed = true;
         resolvedAny = true;
       } else {
@@ -429,21 +530,65 @@ export class GameSession {
     else if (changed) this.emit();
   }
 
+  // ─── Ausbreitung ──────────────────────────────────────────────
+
+  /** Ausbreitungsfortschritt eines Krisenfeldes (0 bis 1) */
+  spreadProgressOf(tile: Tile): number {
+    return tile.crisis ? this.spreadProgress.get(tile) ?? 0 : 0;
+  }
+
+  /** Spielstunden bis zur nächsten Ausbreitung dieses Feldes */
+  hoursUntilSpread(tile: Tile): number {
+    return (1 - this.spreadProgressOf(tile)) * CONFIG.spread.hoursPerSpread;
+  }
+
+  /** Regel: Die Krise breitet sich mit der Zeit aus (jedes Feld nach eigenem Fortschritt) */
+  private advanceSpread(dh: number): void {
+    const step = dh / CONFIG.spread.hoursPerSpread;
+    const ready: Tile[] = [];
+
+    for (const tile of this.grid.all()) {
+      if (!tile.crisis) {
+        this.spreadProgress.delete(tile);
+        continue;
+      }
+      const value = (this.spreadProgress.get(tile) ?? 0) + step;
+      if (value >= 1) {
+        ready.push(tile);
+        this.spreadProgress.set(tile, value - 1);
+      } else {
+        this.spreadProgress.set(tile, value);
+      }
+    }
+
+    if (ready.length === 0) return;
+
+    // Neu betroffene Felder beginnen bei 0 %
+    for (const tile of spreadFrom(this.grid, ready)) {
+      this.spreadProgress.set(tile, 0);
+    }
+
+    if (this.isLost()) this.finish('verloren');
+    else this.emit();
+  }
+
   // ─── Fähigkeiten ──────────────────────────────────────────────
 
-  abilityUsesLeft(role: RoleId): number {
-    return CONFIG.abilities.usesPerWorkPhase - (this.abilityUses.get(role) ?? 0);
+  /** Verbleibende Abklingzeit in Spielstunden (0 = bereit) */
+  abilityCooldownLeft(role: RoleId): number {
+    return Math.max(0, (this.abilityReadyAt.get(role) ?? 0) - this.hours);
   }
 
   canUseAbility(role: RoleId): ActionError {
     if (!ROLES[role].abilityReady) return 'Diese Fähigkeit wird in einer späteren Etappe freigeschaltet.';
-    if (this.phase !== 'arbeit') return 'Fähigkeiten können nur in der Arbeitsphase eingesetzt werden.';
-    if (this.abilityUsesLeft(role) <= 0) return 'Die Fähigkeit wurde in dieser Arbeitsphase bereits genutzt.';
+    if (this.phase !== 'arbeit') return 'Fähigkeiten können erst nach der Besprechung eingesetzt werden.';
+    const left = this.abilityCooldownLeft(role);
+    if (left > 0) return `Die Fähigkeit lädt noch ${Math.ceil(left)} Std.`;
     return null;
   }
 
   private markAbilityUsed(role: RoleId): void {
-    this.abilityUses.set(role, (this.abilityUses.get(role) ?? 0) + 1);
+    this.abilityReadyAt.set(role, this.hours + CONFIG.abilities.cooldownHours);
   }
 
   /** Stabsleitung "Verstärkung anfordern": Informationen gegen Gemeinschafts-Ressourcen tauschen */
@@ -473,7 +618,7 @@ export class GameSession {
     return null;
   }
 
-  /** Einsatzleitung: Einheiten auf einem Feld arbeiten schneller */
+  /** Einsatzleitung: Einheiten auf einem Feld arbeiten eine Zeit lang schneller */
   coordinate(tile: Tile): ActionError {
     const error = this.canUseAbility('einsatzleitung');
     if (error) return error;
@@ -483,7 +628,10 @@ export class GameSession {
     if (units.every((u) => u.coordinated)) return 'Diese Einheiten sind bereits koordiniert.';
 
     this.markAbilityUsed('einsatzleitung');
-    for (const unit of units) unit.coordinated = true;
+    for (const unit of units) {
+      unit.coordinated = true;
+      unit.coordinatedUntil = this.hours + CONFIG.units.coordinationHours;
+    }
     this.emit();
     return null;
   }
@@ -494,10 +642,7 @@ export class GameSession {
     return this.markers.get(tile) ?? null;
   }
 
-  /**
-   * Regel: In der Besprechungsphase können Markierungen auf der Karte gesetzt werden.
-   * Gleiche Markierung erneut setzen = entfernen, andere Markierung = ersetzen.
-   */
+  /** Markieren nur in der Besprechung. Gleiche Markierung erneut = entfernen */
   toggleMarker(tile: Tile, type: MarkerType, role: RoleId): ActionError {
     if (this.phase !== 'besprechung') return 'Markierungen können nur in der Besprechung gesetzt werden.';
 
@@ -507,7 +652,6 @@ export class GameSession {
     return null;
   }
 
-  /** Regel: In der Besprechungsphase kann eine Checkliste für Aufgaben angelegt werden */
   addChecklistItem(text: string, role: RoleId): ActionError {
     if (this.phase !== 'besprechung') return 'Aufgaben können nur in der Besprechung angelegt werden.';
 
@@ -520,7 +664,7 @@ export class GameSession {
     return null;
   }
 
-  /** Abhaken ist auch in der Arbeitsphase möglich */
+  /** Abhaken ist jederzeit möglich */
   toggleChecklistItem(id: number): ActionError {
     if (this.phase === 'ende') return 'Das Spiel ist beendet.';
 

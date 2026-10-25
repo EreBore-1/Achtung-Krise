@@ -1,6 +1,6 @@
 import Phaser from 'phaser';
 import { CONFIG } from '../config';
-import { GameSession } from '../model/GameSession';
+import { GameSession, formatClock, formatGameTime } from '../model/GameSession';
 import { ROLES, ROLE_ORDER } from '../model/roles';
 import type {
   CrisisType, InfoSource, MarkerType, Phase, RoleId, Scenario, Tile, TileType, Unit,
@@ -45,7 +45,6 @@ function computeLayout(width: number, height: number): void {
   VIEW_TOP = PANEL_Y + 150;
   CHECKLIST_TOP = VIEW_TOP + 172;
   AGREEMENT_Y = PANEL_Y + PANEL_HEIGHT - 99;
-  // Größeres Fenster = mehr sichtbare Checklisten-Einträge
   CHECKLIST_ROWS = Math.max(3, Math.floor((AGREEMENT_Y - 10 - CHECKLIST_TOP) / CHECKLIST_ROW_HEIGHT));
   HELP_LINE_Y = height - 24;
 
@@ -126,16 +125,11 @@ const SOURCE_INFO: Record<InfoSource, { icon: string; color: string }> = {
   einschub: { icon: '⚡', color: '#ff9f43' },
 };
 
-const PHASE_NAMES: Record<Phase, string> = {
-  besprechung: 'Besprechung',
-  arbeit: 'Arbeitsphase',
-  ende: 'Ende',
-};
-
 function cssColor(color: number): string {
   return '#' + color.toString(16).padStart(6, '0');
 }
 
+/** Echte Restzeit, z. B. "1:47" */
 function formatTime(ms: number): string {
   const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
   const minutes = Math.floor(totalSeconds / 60);
@@ -191,6 +185,7 @@ export class MapScene extends Phaser.Scene {
   private markerTool: MarkerType | null = null;
   private panelView: PanelView = 'meldungen';
   private lastPhase: Phase | null = null;
+  private lastDay: number | null = null;
   /** Höchste gelesene Meldungs-ID je Rolle */
   private seenMessages = new Map<RoleId, number>();
   private seenEventCount = 0;
@@ -200,6 +195,7 @@ export class MapScene extends Phaser.Scene {
   private icons = new Map<Tile, Phaser.GameObjects.Text>();
   private markerIcons = new Map<Tile, Phaser.GameObjects.Text>();
   private tokens = new Map<Unit, UnitToken>();
+  private spreadGraphics!: Phaser.GameObjects.Graphics;
   private progressGraphics!: Phaser.GameObjects.Graphics;
   private highlightGraphics!: Phaser.GameObjects.Graphics;
   private hoveredTile: Tile | null = null;
@@ -220,6 +216,7 @@ export class MapScene extends Phaser.Scene {
   private viewTabs = new Map<PanelView, Phaser.GameObjects.Text>();
   private agreementText!: Phaser.GameObjects.Text;
   private agreeButton!: Phaser.GameObjects.Text;
+  private callBriefingButton!: Phaser.GameObjects.Text;
   private endBriefingButton!: Phaser.GameObjects.Text;
 
   // Panel: Ansicht "Einsatz"
@@ -261,6 +258,7 @@ export class MapScene extends Phaser.Scene {
     this.seenMessages = data.seenMessages ?? new Map();
     // Bei wiederhergestellter Session nicht automatisch die Ansicht wechseln und keine alten Banner zeigen
     this.lastPhase = data.session ? data.session.phase : null;
+    this.lastDay = data.session ? data.session.day : null;
     this.seenEventCount = data.session ? data.session.eventCount : 0;
 
     this.selectedUnit = null;
@@ -283,10 +281,12 @@ export class MapScene extends Phaser.Scene {
   create(): void {
     computeLayout(this.scale.width, this.scale.height);
     this.session = this.restoredSession ?? new GameSession(this.scenario);
+    if (this.lastDay === null) this.lastDay = this.session.day;
 
     for (const tile of this.session.grid.all()) {
       this.drawTile(tile);
     }
+    this.spreadGraphics = this.add.graphics().setDepth(2.2);
     this.progressGraphics = this.add.graphics().setDepth(4);
     this.highlightGraphics = this.add.graphics().setDepth(5);
     this.createUnitTokens();
@@ -310,12 +310,20 @@ export class MapScene extends Phaser.Scene {
   /** Läuft jeden Frame */
   update(_time: number, delta: number): void {
     this.session.update(delta);
-    this.timerText.setText(this.session.phase === 'ende' ? '' : formatTime(this.session.timeLeftMs));
-
-    // Diese Anzeigen ändern sich laufend durch den Bearbeitungsfortschritt
+    this.updateLive();
     this.drawProgressBars();
-    this.updateUnitButtons();
     if (this.hoveredTile) this.updateInfo(this.hoveredTile);
+  }
+
+  /** Anzeigen, die sich mit der laufenden Zeit ändern */
+  private updateLive(): void {
+    const session = this.session;
+    if (session.phase === 'ende') this.timerText.setText('');
+    else this.timerText.setText(`${session.phase === 'besprechung' ? '⏸ ' : ''}${formatClock(session.hours)}`);
+
+    this.updatePhaseText();
+    this.refreshEinsatzView();
+    this.updateBriefingControls();
   }
 
   /** Fenstergröße geändert: Oberfläche neu aufbauen, Spielstand behalten */
@@ -384,7 +392,8 @@ export class MapScene extends Phaser.Scene {
     this.add.text(
       16,
       HELP_LINE_Y,
-      '[1] [2] [3] Rolle    [L] Ansicht wechseln    [Esc] Abbrechen    [N] Phase überspringen (Test)    [S] Szenario    [R] Neues Spiel    [F11] Vollbild',
+      '[1] [2] [3] Rolle    [L] Ansicht    [B] Besprechung    [Esc] Abbrechen    ' +
+        `[N] +${CONFIG.time.testSkipHours} Std. / Besprechung beenden (Test)    [S] Szenario    [R] Neues Spiel    [F11] Vollbild`,
       { fontSize: '13px', color: '#aaaaaa' }
     );
   }
@@ -440,10 +449,18 @@ export class MapScene extends Phaser.Scene {
     this.createLagebildView();
     this.createMeldungenView();
 
-    // Steuerung der Besprechung: immer am unteren Rand des Panels
-    this.agreementText = this.add.text(CONTENT_X, AGREEMENT_Y, '', { fontSize: '14px', color: '#ffffff' });
+    // Besprechung: immer am unteren Rand des Panels
+    this.agreementText = this.add.text(CONTENT_X, AGREEMENT_Y, '', {
+      fontSize: '14px',
+      color: '#ffffff',
+      wordWrap: { width: CONTENT_WIDTH },
+    });
     this.agreeButton = this.makeButton(CONTENT_X, AGREEMENT_Y + 22, 'Zustimmen', () =>
       this.session.toggleAgreement(this.activeRole)
+    );
+    // Gleiche Position wie "Zustimmen": Es ist immer nur einer der beiden Knöpfe sichtbar
+    this.callBriefingButton = this.makeButton(CONTENT_X, AGREEMENT_Y + 22, '🗣️ Besprechung einberufen [B]', () =>
+      this.onBriefingRequested()
     );
     this.endBriefingButton = this.makeButton(CONTENT_X, AGREEMENT_Y + 60, 'Besprechung beenden ▶', () => {
       const error = this.session.endBriefing(this.activeRole);
@@ -469,7 +486,6 @@ export class MapScene extends Phaser.Scene {
       const button = this.makeButton(CONTENT_X, VIEW_TOP + 132 + i * 50, 'Einheit', () =>
         this.onUnitButtonClicked(i)
       );
-      // Feste Breite für einheitliche Knöpfe, Zeilenumbruch statt Abschneiden
       button.setFontSize(13).setWordWrapWidth(CONTENT_WIDTH - 30).setFixedSize(CONTENT_WIDTH, 0);
       this.unitButtons.push(button);
     }
@@ -579,7 +595,6 @@ export class MapScene extends Phaser.Scene {
       wordWrap: { width: CONTENT_WIDTH },
     });
 
-    // Feste Anzahl an Plätzen, die bei jeder Aktualisierung neu befüllt und positioniert werden
     for (let i = 0; i < MESSAGE_SLOTS; i++) {
       const header = this.add.text(CONTENT_X, 0, '', {
         fontSize: '12px',
@@ -644,8 +659,9 @@ export class MapScene extends Phaser.Scene {
       const next = VIEW_ORDER[(VIEW_ORDER.indexOf(this.panelView) + 1) % VIEW_ORDER.length];
       this.switchView(next);
     });
+    keyboard.on('keydown-B', () => this.onBriefingRequested());
     keyboard.on('keydown-ESC', () => this.cancelSelection());
-    keyboard.on('keydown-N', () => this.session.nextPhase());
+    keyboard.on('keydown-N', () => this.session.skipForward());
     keyboard.on('keydown-R', () => this.scene.restart({ scenario: this.scenario }));
     keyboard.on('keydown-S', () => {
       const other: Scenario = this.scenario === 'waldbrand' ? 'hochwasser' : 'waldbrand';
@@ -687,6 +703,11 @@ export class MapScene extends Phaser.Scene {
     this.refresh();
   }
 
+  private onBriefingRequested(): void {
+    const error = this.session.startBriefing();
+    if (error) this.showMessage(error, true);
+  }
+
   private onUnitButtonClicked(index: number): void {
     const unit = this.session.unitsOf(this.activeRole)[index];
     if (unit) this.selectUnit(unit);
@@ -694,11 +715,15 @@ export class MapScene extends Phaser.Scene {
 
   private selectUnit(unit: Unit): void {
     if (this.session.phase !== 'arbeit') {
-      this.showMessage('Einheiten können nur in der Arbeitsphase bewegt werden.', true);
+      this.showMessage('Einheiten können erst nach der Besprechung bewegt werden.', true);
+      return;
+    }
+    if (!this.session.isUnitAvailable(unit)) {
+      this.showMessage(`Einheit ${unit.number} ist erst ab ${formatGameTime(unit.availableAt)} verfügbar.`, true);
       return;
     }
     if (unit.disabled) {
-      this.showMessage('Diese Einheit ist bis zum Ende der Arbeitsphase ausgefallen.', true);
+      this.showMessage('Diese Einheit ist ausgefallen.', true);
       return;
     }
     this.coordinationMode = false;
@@ -712,7 +737,6 @@ export class MapScene extends Phaser.Scene {
       if (unit.tile) this.onTileClicked(unit.tile);
       return;
     }
-    // Eigene Einheit anklicken = auswählen, sonst zählt der Klick als Klick auf das Feld
     if (!this.coordinationMode && unit.role === this.activeRole) this.selectUnit(unit);
     else if (unit.tile) this.onTileClicked(unit.tile);
   }
@@ -729,7 +753,7 @@ export class MapScene extends Phaser.Scene {
       return;
     }
 
-    // Arbeitsphase: Koordination
+    // Laufende Zeit: Koordination
     if (this.coordinationMode) {
       const error = this.session.coordinate(tile);
       if (error) {
@@ -737,12 +761,12 @@ export class MapScene extends Phaser.Scene {
         return;
       }
       this.coordinationMode = false;
-      this.showMessage('Koordination aktiv: Die Einheiten auf diesem Feld arbeiten schneller.');
+      this.showMessage(`Koordination aktiv: Die Einheiten arbeiten ${CONFIG.units.coordinationHours} Std. schneller.`);
       this.refresh();
       return;
     }
 
-    // Arbeitsphase: Einheit bewegen
+    // Laufende Zeit: Einheit bewegen
     if (this.selectedUnit) {
       const error = this.session.moveUnit(this.selectedUnit, this.activeRole, tile);
       if (error) {
@@ -768,9 +792,8 @@ export class MapScene extends Phaser.Scene {
       this.showMessage('Aufgaben können nur in der Besprechung angelegt werden.', true);
       return;
     }
-    // Übergangslösung: Eingabefenster des Browsers
     const text = window.prompt(`Neue Aufgabe (${ROLES[this.activeRole].name}):`);
-    if (text === null) return; // abgebrochen
+    if (text === null) return;
 
     const error = this.session.addChecklistItem(text, this.activeRole);
     if (error) this.showMessage(error, true);
@@ -881,7 +904,16 @@ export class MapScene extends Phaser.Scene {
     if (!inBriefing) this.markerTool = null;
     if (this.selectedUnit?.disabled) this.selectedUnit = null;
 
-    // Neuer Einschub: Banner anzeigen
+    // Neuer Tag: Hinweis anzeigen
+    if (this.lastDay !== null && session.day !== this.lastDay) {
+      this.lastDay = session.day;
+      const parts = [`🌅 Tag ${session.day} beginnt`];
+      if (session.resuppliedToday > 0) parts.push(`📦 Nachschub +${session.resuppliedToday}`);
+      if (session.unlockedToday > 0) parts.push(`🚒 ${session.unlockedToday} neue Einheiten verfügbar`);
+      this.showMessage(parts.join('  ·  '), false, 6000);
+    }
+
+    // Neuer Einschub: Banner anzeigen (hat Vorrang vor dem Tageshinweis)
     if (session.eventCount !== this.seenEventCount) {
       this.seenEventCount = session.eventCount;
       if (session.lastEventRole) {
@@ -903,10 +935,10 @@ export class MapScene extends Phaser.Scene {
 
       hex.setFillStyle(crisis ? CRISIS_COLORS[crisis] : TILE_COLORS[tile.type]);
       icon.setText(crisis ? CRISIS_ICONS[crisis] : '');
+      // In der Besprechung abgedunkelt: Die Zeit steht still
       hex.setAlpha(inBriefing ? 0.55 : 1);
       icon.setAlpha(inBriefing ? 0.7 : 1);
 
-      // Markierungen bleiben auch in der Besprechung voll sichtbar: Sie sind das Planungswerkzeug
       if (marker) {
         markerIcon
           .setText(MARKER_INFO[marker.type].icon)
@@ -924,6 +956,7 @@ export class MapScene extends Phaser.Scene {
     this.statusText.setText(
       `Tag ${session.day}/${CONFIG.maxDays}  |  Szenario: ${SCENARIO_NAMES[session.scenario]}`
     );
+    this.updatePhaseText();
 
     // Kopfzeile rechts: Ressourcen und Krisenstand
     const total = session.grid.all().length;
@@ -933,22 +966,7 @@ export class MapScene extends Phaser.Scene {
     this.resourceText.setText(
       `📦 ${session.resources} Ressourcen  ·  Nachschub: Tag ${session.nextResupplyDay()}`
     );
-    this.crisisText.setText(
-      `Krisenfelder${inBriefing ? ' (bekannt)' : ''}: ${count}/${total} (${percent} %)  ·  Niederlage ab ${threshold} %`
-    );
-
-    if (session.phase === 'besprechung') {
-      let situation =
-        session.day === 1
-          ? 'Lage noch unbekannt. Wertet eure Meldungen aus!'
-          : 'Lagebild vom Vortag. Neue Entwicklungen stehen in euren Meldungen.';
-      if (session.resuppliedToday > 0) situation += `  |  📦 Nachschub: +${session.resuppliedToday}`;
-      this.phaseText.setText(`🗣️ BESPRECHUNG: ${situation}`).setColor('#ffd166');
-    } else if (session.phase === 'arbeit') {
-      this.phaseText.setText('🛠️ ARBEITSPHASE: Aktuelle Lage sichtbar, Einheiten einsetzen!').setColor('#7bed9f');
-    } else {
-      this.phaseText.setText('Spiel beendet').setColor('#ffffff');
-    }
+    this.crisisText.setText(`Krisenfelder: ${count}/${total} (${percent} %)  ·  Niederlage ab ${threshold} %`);
 
     this.refreshPanel();
 
@@ -961,10 +979,27 @@ export class MapScene extends Phaser.Scene {
     if (this.hoveredTile) this.updateInfo(this.hoveredTile);
   }
 
-  private refreshPanel(): void {
+  private updatePhaseText(): void {
     const session = this.session;
+    if (session.phase === 'besprechung') {
+      this.phaseText
+        .setText(
+          `⏸ BESPRECHUNG: Zeit angehalten (noch ${formatTime(session.briefingLeftMs)}). Meldungen teilen, Lagebild erstellen!`
+        )
+        .setColor('#ffd166');
+    } else if (session.phase === 'arbeit') {
+      const next =
+        session.canStartBriefing() === null
+          ? 'Besprechung jetzt möglich [B]'
+          : `Nächste Besprechung ab ${formatGameTime(session.nextBriefingAt())}`;
+      this.phaseText.setText(`▶ EINSATZ LÄUFT  |  ${next}`).setColor('#7bed9f');
+    } else {
+      this.phaseText.setText('Spiel beendet').setColor('#ffffff');
+    }
+  }
+
+  private refreshPanel(): void {
     const role = ROLES[this.activeRole];
-    const inBriefing = session.phase === 'besprechung';
 
     this.roleTitle.setText(role.name).setColor(cssColor(role.color));
 
@@ -994,17 +1029,36 @@ export class MapScene extends Phaser.Scene {
       tab.setBackgroundColor(active ? '#dddddd' : TAB_COLOR).setColor(active ? '#111111' : unread ? '#ffd166' : '#ffffff');
     });
 
-    // Besprechung: Zustimmung und Sonderrecht der Stabsleitung
-    this.agreementText.setVisible(inBriefing);
+    this.updateBriefingControls();
+  }
+
+  /** Unterer Panelbereich: Besprechung einberufen bzw. zustimmen und beenden */
+  private updateBriefingControls(): void {
+    const session = this.session;
+    const inBriefing = session.phase === 'besprechung';
+    const running = session.phase === 'arbeit';
+
+    this.agreementText.setVisible(inBriefing || running);
     this.agreeButton.setVisible(inBriefing);
     this.endBriefingButton.setVisible(inBriefing && this.activeRole === 'stabsleitung');
+    this.callBriefingButton.setVisible(running);
 
     if (inBriefing) {
       const agreed = session.hasAgreed(this.activeRole);
-      this.agreementText.setText(`Zustimmung zum Beenden: ${session.agreementCount()}/${ROLE_ORDER.length}`);
+      this.agreementText.setText(
+        `Besprechung endet in ${formatTime(session.briefingLeftMs)}  ·  Zustimmung: ${session.agreementCount()}/${ROLE_ORDER.length}`
+      );
       this.agreeButton
         .setText(agreed ? '✔ Zugestimmt (zurückziehen)' : 'Besprechung beenden: Zustimmen')
         .setBackgroundColor(agreed ? '#2e8b57' : BUTTON_COLOR);
+    } else if (running) {
+      const available = session.canStartBriefing() === null;
+      this.agreementText.setText(
+        available
+          ? `Besprechung verfügbar (1x pro ${CONFIG.briefing.cooldownHours} Std., hält die Zeit an)`
+          : `Nächste Besprechung ab ${formatGameTime(session.nextBriefingAt())}`
+      );
+      this.callBriefingButton.setBackgroundColor(available ? BUTTON_COLOR : BUTTON_DISABLED);
     }
   }
 
@@ -1012,11 +1066,11 @@ export class MapScene extends Phaser.Scene {
     const session = this.session;
     const role = ROLES[this.activeRole];
 
-    const usesLeft = session.abilityUsesLeft(this.activeRole);
+    const left = session.abilityCooldownLeft(this.activeRole);
+    const state = !role.abilityReady ? '(folgt)' : left > 0 ? `(⏳ ${Math.ceil(left)} Std.)` : '(bereit)';
     const usable = session.canUseAbility(this.activeRole) === null;
-    const label = `⭐ ${role.abilityName} ${role.abilityReady ? `(${usesLeft}x)` : '(folgt)'}`;
     const color = this.coordinationMode ? BUTTON_ACTIVE : usable ? BUTTON_COLOR : BUTTON_DISABLED;
-    this.abilityButton.setText(label).setBackgroundColor(color);
+    this.abilityButton.setText(`⭐ ${role.abilityName} ${state}`).setBackgroundColor(color);
     this.abilityText.setText(role.abilityDescription);
 
     this.updateUnitButtons();
@@ -1025,12 +1079,14 @@ export class MapScene extends Phaser.Scene {
     const processingCost = CONFIG.resources.processingCost;
     let hint = '';
     if (session.phase === 'besprechung')
-      hint = 'Aktionen sind erst in der Arbeitsphase möglich. Meldungen und Lagebild findest du über [L].';
+      hint = 'Zeit angehalten: Einheiten und Fähigkeiten erst nach der Besprechung. Meldungen und Lagebild über [L].';
     else if (this.coordinationMode) hint = 'Koordination: Klicke auf ein Feld mit Einheiten.  [Esc] Abbrechen';
     else if (this.selectedUnit)
       hint = `Einheit ${this.selectedUnit.number} gewählt: Klicke auf das Zielfeld (kostet ${moveCost}).  [Esc] Abbrechen`;
     else if (session.phase === 'arbeit')
-      hint = `Einheit wählen, dann Feld anklicken. Bewegen kostet ${moveCost}, Bearbeitungsstart ${processingCost} Ressource.`;
+      hint =
+        `Einheit wählen, dann Feld anklicken. Bewegen kostet ${moveCost}, Bearbeitungsstart ${processingCost}. ` +
+        `Eine Bearbeitung dauert ${CONFIG.units.processingHours} Std.`;
     this.hintText.setText(hint);
   }
 
@@ -1038,7 +1094,6 @@ export class MapScene extends Phaser.Scene {
     const session = this.session;
     const inBriefing = session.phase === 'besprechung';
 
-    // Markierungswerkzeuge
     this.markerButtons.forEach((button, index) => {
       const active = this.markerTool === MARKER_ORDER[index];
       button.setBackgroundColor(active ? BUTTON_ACTIVE : inBriefing ? BUTTON_COLOR : BUTTON_DISABLED);
@@ -1085,15 +1140,14 @@ export class MapScene extends Phaser.Scene {
     const messages = session.messagesFor(role); // neueste zuerst
     const seenBefore = this.seenMessages.get(role) ?? 0;
     const canExchange = isStab && session.canUseAbility('stabsleitung') === null;
-    // In der Arbeitsphase ist der Besprechungsbereich ausgeblendet: mehr Platz für Meldungen
-    const bottom = session.phase === 'besprechung' ? AGREEMENT_Y - 10 : PANEL_Y + PANEL_HEIGHT - 10;
+    const bottom = AGREEMENT_Y - 10;
 
     this.messagesTitle.setText(`Meldungen für ${ROLES[role].name} (${messages.length})`);
     let hint = 'Nur deine Rolle sieht diese Meldungen: Teilt euer Wissen! 📍 anklicken zeigt das Feld.';
     if (isStab) {
       hint +=
         ` ⇄ tauscht eine Meldung gegen +${CONFIG.abilities.reinforcementAmount} Ressourcen ` +
-        `(Arbeitsphase, ${CONFIG.abilities.usesPerWorkPhase}x). Die Meldung ist danach weg.`;
+        `(bei laufender Zeit, Abklingzeit ${CONFIG.abilities.cooldownHours} Std.). Die Meldung ist danach weg.`;
     }
     this.messagesHint.setText(hint);
 
@@ -1118,7 +1172,7 @@ export class MapScene extends Phaser.Scene {
       const source = SOURCE_INFO[message.source];
       const isNew = message.id > seenBefore;
       slot.header
-        .setText(`${isNew ? '● NEU  ' : ''}${source.icon} ${message.title}  ·  Tag ${message.day}, ${PHASE_NAMES[message.phase]}`)
+        .setText(`${isNew ? '● NEU  ' : ''}${source.icon} ${message.title}  ·  ${formatGameTime(message.hours)}`)
         .setColor(source.color)
         .setY(y)
         .setVisible(true);
@@ -1162,26 +1216,34 @@ export class MapScene extends Phaser.Scene {
     this.unitButtons.forEach((button, index) => {
       const unit = units[index];
       const selected = unit === this.selectedUnit;
+      const locked = !this.session.isUnitAvailable(unit);
+      let background = TAB_COLOR;
+      if (selected) background = cssColor(ROLES[unit.role].color);
+      else if (unit.disabled) background = '#5a2e2e';
+      else if (locked) background = '#26263a';
+
       button
         .setText(this.unitLabel(unit))
-        .setBackgroundColor(selected ? cssColor(ROLES[unit.role].color) : unit.disabled ? '#5a2e2e' : TAB_COLOR)
-        .setColor(selected ? '#111111' : '#ffffff');
+        .setBackgroundColor(background)
+        .setColor(selected ? '#111111' : locked ? '#888888' : '#ffffff');
     });
   }
 
   private unitLabel(unit: Unit): string {
+    const session = this.session;
     const name = `Einheit ${unit.number}`;
-    if (!unit.tile) return `${name}\nim Bereitstellungsraum`;
+    if (!session.isUnitAvailable(unit)) return `${name}  🔒\nverfügbar ab ${formatGameTime(unit.availableAt)}`;
+    if (!unit.tile) return `${name}\nim Bereitstellungsraum, einsatzbereit`;
 
     const tile = unit.tile;
     let status: string;
 
     if (unit.disabled) {
-      status = '❌ ausgefallen bis Ende der Arbeitsphase';
-    } else if (this.session.phase !== 'arbeit') {
-      status = 'wartet auf Arbeitsphase';
+      status = `❌ ausgefallen, noch ${Math.ceil(unit.disabledUntil - session.hours)} Std.`;
+    } else if (session.phase === 'besprechung') {
+      status = 'Zeit angehalten (Besprechung)';
     } else {
-      switch (this.session.processingStatus(tile)) {
+      switch (session.processingStatus(tile)) {
         case 'fehlende-rolle':
           status = 'wartet auf Einheit einer weiteren Rolle';
           break;
@@ -1189,13 +1251,13 @@ export class MapScene extends Phaser.Scene {
           status = 'wartet auf Ressource';
           break;
         case 'laeuft':
-          status = `bearbeitet ${CRISIS_NAMES[tile.crisis!]}: ${Math.floor(this.session.progressOf(tile) * 100)} %`;
+          status = `bearbeitet ${CRISIS_NAMES[tile.crisis!]}: ${Math.floor(session.progressOf(tile) * 100)} %`;
           break;
         default:
           status = 'einsatzbereit';
       }
     }
-    if (unit.coordinated) status += '  ⚡';
+    if (unit.coordinated) status += `  ⚡ ${Math.ceil(unit.coordinatedUntil - session.hours)} Std.`;
 
     return `${name}  ·  Feld (${tile.col}, ${tile.row})\n${status}`;
   }
@@ -1210,8 +1272,9 @@ export class MapScene extends Phaser.Scene {
     if (crisis) {
       const required = session.requiredRoles(tile);
       text += `  |  Benötigt ${required} ${required === 1 ? 'Rolle' : 'Rollen'}`;
+      text += `  |  Ausbreitung in ${Math.ceil(session.hoursUntilSpread(tile))} Std.`;
       const progress = session.progressOf(tile);
-      if (session.phase === 'arbeit' && progress > 0) text += `  |  Fortschritt ${Math.floor(progress * 100)} %`;
+      if (progress > 0) text += `  |  Bearbeitung ${Math.floor(progress * 100)} %`;
     }
 
     const unitCount = session.unitsOn(tile).length;
@@ -1226,7 +1289,7 @@ export class MapScene extends Phaser.Scene {
     this.infoText.setText(text);
   }
 
-  // ─── Einheiten und Fortschritt zeichnen ───────────────────────
+  // ─── Einheiten, Ausbreitung und Fortschritt zeichnen ──────────
 
   private createUnitTokens(): void {
     for (const unit of this.session.units) {
@@ -1278,7 +1341,7 @@ export class MapScene extends Phaser.Scene {
       const y = center.y + distance * Math.sin(angle);
 
       const selected = unit === this.selectedUnit;
-      const alpha = unit.disabled ? 0.35 : 1; // ausgefallene Einheiten blass
+      const alpha = unit.disabled ? 0.35 : 1;
       circle
         .setPosition(x, y)
         .setVisible(true)
@@ -1288,17 +1351,37 @@ export class MapScene extends Phaser.Scene {
     }
   }
 
-  /** Fortschrittsbalken am unteren Feldrand (rot = blockiert). Nur in der Arbeitsphase */
+  /**
+   * Ausbreitungsring um jedes Krisensymbol (gelb, kurz vor der Ausbreitung rot)
+   * und Bearbeitungsbalken am unteren Feldrand (rot = blockiert)
+   */
   private drawProgressBars(): void {
     const g = this.progressGraphics;
+    const sg = this.spreadGraphics;
     g.clear();
-    if (this.session.phase !== 'arbeit') return;
+    sg.clear();
+
+    const radius = HEX_SIZE * 0.42;
+    const ringWidth = Math.max(2, HEX_SIZE * 0.08);
 
     for (const tile of this.session.grid.all()) {
-      const status = this.session.processingStatus(tile);
-      if (status === 'keine-krise' || status === 'keine-einheiten') continue;
-
+      if (!this.session.visibleCrisis(tile)) continue;
       const { x, y } = this.tileToPixel(tile);
+
+      // Ausbreitung
+      const spread = this.session.spreadProgressOf(tile);
+      sg.lineStyle(ringWidth, 0x000000, 0.35).strokeCircle(x, y, radius);
+      if (spread > 0) {
+        sg.lineStyle(ringWidth, spread > 0.75 ? 0xff4d4d : 0xffd166, 1);
+        sg.beginPath();
+        sg.arc(x, y, radius, -Math.PI / 2, -Math.PI / 2 + spread * Math.PI * 2);
+        sg.strokePath();
+      }
+
+      // Bearbeitung
+      const status = this.session.processingStatus(tile);
+      if (status === 'keine-einheiten') continue;
+
       const width = HEX_SIZE * 0.7;
       const height = Math.max(5, HEX_SIZE * 0.12);
       const left = x - width / 2;

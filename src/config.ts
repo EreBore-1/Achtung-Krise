@@ -8,24 +8,41 @@ export const CONFIG = {
     maxForestSize: 8,
     settlements: 10,
   },
-  /** Phasendauern in Sekunden (im echten Spiel jeweils 15 Minuten = 900) */
-  phases: {
-    briefingSeconds: 120,
-    workSeconds: 120,
+  time: {
+    /** Echte Sekunden pro Spielstunde (5 → ein Spieltag dauert 120 Sekunden) */
+    secondsPerHour: 5,
+    /** Taste N (Test): so viele Spielstunden vorspulen */
+    testSkipHours: 6,
   },
-  /** Nach diesem Tag ist das Spiel gewonnen. Zum Testen bewusst hoch */
-  maxDays: 30,
-  /** Auf wie viele Nachbarfelder sich ein Krisenfeld pro Tag ausbreitet */
-  spreadPerTile: 3,
+  briefing: {
+    /** Dauer einer Besprechung in echten Sekunden. Die Spielzeit steht dabei still */
+    seconds: 120,
+    /** Mindestabstand zwischen zwei Besprechungen in Spielstunden */
+    cooldownHours: 24,
+    /** Spiel beginnt mit einer Besprechung um 0:00 Uhr (zählt als Besprechung von Tag 1) */
+    startWithBriefing: true,
+  },
+  /** Nach so vielen Tagen endet das Spiel (gewonnen, falls nicht vorher verloren) */
+  maxDays: 14,
+  spread: {
+    /** Alle wie viele Spielstunden ein Krisenfeld auf Nachbarfelder übergreift */
+    hoursPerSpread: 12,
+    /** Auf wie viele Nachbarfelder es dabei übergreift */
+    perTile: 1,
+  },
   /** Ab diesem Anteil an Krisenfeldern ist das Spiel verloren (0.7 = 70 %) */
   lossThreshold: 0.7,
 
   units: {
     perRole: 3,
-    /** Bearbeitungszeit als Anteil der Arbeitsphase (1.0 = ganze Phase wie im Originalkonzept) */
-    processingShare: 0.5,
+    /** Freischaltung in Spielstunden für Einheit 1, 2 und 3 jeder Rolle */
+    unlockHours: [24, 48, 72],
+    /** Bearbeitungsdauer in Spielstunden (Hälfte der Ausbreitungszeit) */
+    processingHours: 6,
     /** Arbeitstempo koordinierter Einheiten (1.5 = 50 % schneller) */
     coordinationSpeed: 1.5,
+    /** Wirkungsdauer der Koordination in Spielstunden */
+    coordinationHours: 12,
   },
   resources: {
     /** Regel: Das Spiel beginnt mit der doppelten Anzahl an Ressourcen wie Spielende */
@@ -34,12 +51,13 @@ export const CONFIG = {
     moveCost: 1,
     /** Einmalige Kosten beim Start der Bearbeitung eines Krisenfeldes */
     processingCost: 1,
-    /** Alle wie viele Tage Nachschub kommt (2 = Tag 2, 4, 6 …) */
+    /** Alle wie viele Tage um 0:00 Uhr Nachschub kommt (2 = Tag 2, 4, 6 …) */
     resupplyEveryDays: 2,
-    resupplyAmount: 5,
+    resupplyAmount: 3,
   },
   abilities: {
-    usesPerWorkPhase: 1,
+    /** Abklingzeit aller Fähigkeiten in Spielstunden */
+    cooldownHours: 12,
     /** "Bevölkerung informieren": so viel später tritt die Niederlage ein (0.02 = 2 %) */
     informThresholdBonus: 0.02,
     /** "Verstärkung anfordern": so viele Ressourcen gibt es pro eingetauschter Meldung */
@@ -52,21 +70,20 @@ export const CONFIG = {
   },
   /** Rollenabhängige Informationen zu Beginn jeder Besprechung */
   info: {
-    /** Anzahl Bürgermeldungen pro Besprechung (BuMa) */
     citizenReports: 2,
-    /** Wahrscheinlichkeit, dass eine Bürgermeldung das richtige Feld nennt (sonst ein Nachbarfeld) */
     citizenAccuracy: 0.7,
-    /** Höchstzahl an Rückmeldungen der Einheiten pro Besprechung (Einsatzleitung) */
     unitReports: 3,
   },
-  /** Einschübe während der Arbeitsphase */
+  /** Einschübe */
   events: {
-    /** Wahrscheinlichkeit für einen Einschub pro Arbeitsphase (0.5 = 50 %) */
-    chancePerWorkPhase: 0.5,
-    /** Frühester und spätester Zeitpunkt als Anteil der Arbeitsphase */
+    /** Wahrscheinlichkeit für einen Einschub pro Spieltag (0.5 = 50 %) */
+    chancePerDay: 0.5,
+    /** Frühester und spätester Zeitpunkt als Anteil des Tages (0.2 = ca. 5 Uhr) */
     earliest: 0.2,
     latest: 0.8,
     /** Ressourcenverlust beim Einschub "Materiallager beschädigt" */
     resourceLoss: 2,
+    /** Dauer eines Einheitenausfalls in Spielstunden */
+    outageHours: 12,
   },
 };

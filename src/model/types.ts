@@ -6,6 +6,7 @@ export type CrisisType = 'waldbrand' | 'ueberschwemmung';
 
 export type Scenario = 'waldbrand' | 'hochwasser';
 
+/** 'arbeit' = Spielzeit läuft, 'besprechung' = Spielzeit angehalten */
 export type Phase = 'besprechung' | 'arbeit' | 'ende';
 
 export type GameResult = 'gewonnen' | 'verloren';
@@ -21,12 +22,15 @@ export interface Tile {
 }
 
 export interface Unit {
-  id: string;           // z. B. "buma-2"
+  id: string;               // z. B. "buma-2"
   role: RoleId;
-  number: number;       // 1 bis 3 innerhalb der Rolle
-  tile: Tile | null;    // null = im Bereitstellungsraum
-  coordinated: boolean; // durch "Koordination" beschleunigt
-  disabled: boolean;    // durch einen Einschub ausgefallen
+  number: number;           // 1 bis 3 innerhalb der Rolle
+  tile: Tile | null;        // null = im Bereitstellungsraum
+  availableAt: number;      // ab dieser Spielstunde einsetzbar
+  coordinated: boolean;     // durch "Koordination" beschleunigt
+  coordinatedUntil: number; // Spielstunde, zu der die Koordination endet
+  disabled: boolean;        // durch einen Einschub ausgefallen
+  disabledUntil: number;    // Spielstunde, zu der der Ausfall endet
 }
 
 export type MarkerType = 'gefahr' | 'prioritaet' | 'einheit' | 'erledigt';
@@ -49,8 +53,7 @@ export type InfoSource = 'lagemeldung' | 'buergermeldung' | 'einheitenmeldung' |
 export interface InfoMessage {
   id: number;
   role: RoleId;      // wer die Meldung sieht
-  day: number;
-  phase: Phase;      // wann sie eingegangen ist
+  hours: number;     // Spielzeit des Eingangs
   source: InfoSource;
   title: string;
   text: string;
