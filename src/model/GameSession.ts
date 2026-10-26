@@ -2,7 +2,7 @@ import { CONFIG } from '../config';
 import { generateMap } from './MapGenerator';
 import { clearCrisis, crisisCount, spreadFrom, startInitialCrisis, startRandomCrisis } from './CrisisSystem';
 import type { HexGrid } from './HexGrid';
-import { CRISIS_NAMES, citizenReports, situationReport, unitReports, type InfoDraft } from './InfoSystem';
+import { CRISIS_NAMES, citizenReport, leitstelleReport, situationReport, type InfoDraft } from './InfoSystem';
 import { ROLES, ROLE_ORDER } from './roles';
 import type {
   ChecklistItem, CrisisType, GameResult, InfoMessage, Marker, MarkerType, Phase, RoleId, Scenario, Tile, Unit,
@@ -22,6 +22,13 @@ export type ProcessingStatus =
 
 type EventKind = 'notruf' | 'material' | 'ausfall';
 
+/** Eine Meldung, die zu einem späteren Zeitpunkt eingeht */
+interface ScheduledReport {
+  at: number;
+  kind: 'buerger' | 'leitstelle';
+  tile: Tile;
+}
+
 const HOURS_PER_DAY = 24;
 
 /** Uhrzeit in 10-Minuten-Schritten, z. B. "06:30 Uhr" */
@@ -37,10 +44,14 @@ export function formatGameTime(hours: number): string {
   return `Tag ${Math.floor(hours / HOURS_PER_DAY) + 1}, ${formatClock(hours)}`;
 }
 
+function randomBetween([min, max]: [number, number]): number {
+  return min + Math.random() * (max - min);
+}
+
 /**
  * Steuert den Spielablauf in Echtzeit: Spieluhr, Besprechungen (Pause), Ausbreitung,
- * Einheiten, Ressourcen, Fähigkeiten, Informationen, Einschübe, Sieg und Niederlage.
- * Enthält bewusst keinen Phaser-Code.
+ * verzögerte Sicht, Einheiten, Ressourcen, Fähigkeiten, Meldungen, Einschübe,
+ * Sieg und Niederlage. Enthält bewusst keinen Phaser-Code.
  */
 export class GameSession {
   readonly grid: HexGrid;
@@ -64,6 +75,9 @@ export class GameSession {
   /** Alle Meldungen. Jede Meldung ist nur für eine Rolle sichtbar */
   readonly messages: InfoMessage[] = [];
   private nextMessageId = 1;
+  private scheduledReports: ScheduledReport[] = [];
+  private nextSituationReportAt = 0;
+
   /** Zählt die Einschübe, damit die Oberfläche neue erkennen kann */
   eventCount = 0;
   lastEventRole: RoleId | null = null;
@@ -72,8 +86,14 @@ export class GameSession {
   /** Spielstunde der letzten Besprechung */
   private lastBriefingAt = -Infinity;
 
-  /** Stand der Krisen am Ende der letzten Besprechung */
-  private knownCrises = new Map<Tile, CrisisType>();
+  /** Lagebild: Stand der Krisen zum Zeitpunkt des letzten Lagebilds */
+  private snapshot = new Map<Tile, CrisisType>();
+  /** Spielstunde des letzten Lagebilds (null = noch keins) */
+  lastSnapshotAt: number | null = null;
+  /** Zählt die Lagebilder, damit die Oberfläche neue erkennen kann */
+  snapshotCount = 0;
+  private nextSnapshotHour = 0;
+
   /** Bearbeitungsfortschritt je Krisenfeld (0 bis 1) */
   private progress = new Map<Tile, number>();
   /** Ausbreitungsfortschritt je Krisenfeld (0 bis 1) */
@@ -98,8 +118,23 @@ export class GameSession {
     this.grid = generateMap(CONFIG.map.cols, CONFIG.map.rows);
     // Regel: Das Spiel beginnt mit der doppelten Anzahl an Gemeinschafts-Ressourcen wie Spieler
     this.resources = CONFIG.resources.startPerPlayer * ROLE_ORDER.length;
-    startInitialCrisis(this.grid, scenario);
+    const startTile = startInitialCrisis(this.grid, scenario);
     this.createUnits();
+
+    // Verzögerte Sicht: erstes Lagebild sofort oder nach einem Intervall
+    this.nextSnapshotHour = CONFIG.vision.snapshotEveryHours;
+    if (CONFIG.vision.snapshotAtStart) this.takeSnapshot(0);
+    this.nextSituationReportAt = CONFIG.info.situationReportOffsetHours;
+
+    // Regel: Alle Spielenden erhalten zu Beginn unterschiedliche, rollenabhängige Informationen
+    if (startTile) {
+      this.addMessages([
+        situationReport(this.grid, [startTile], 'Spielbeginn'),
+        citizenReport(this.grid, startTile),
+        leitstelleReport(startTile),
+      ]);
+    }
+
     this.planEvent();
     if (CONFIG.briefing.startWithBriefing) this.beginBriefing();
   }
@@ -193,6 +228,9 @@ export class GameSession {
       this.eventAtHour = null;
       this.triggerEvent();
     }
+    if (this.phase !== 'arbeit') return;
+
+    this.updateIntel();
   }
 
   /** Koordination, Ausfälle und Abklingzeiten laufen ab */
@@ -285,13 +323,11 @@ export class GameSession {
     this.briefingLeftMs = CONFIG.briefing.seconds * 1000;
     this.lastBriefingAt = this.hours;
     this.agreed.clear();
-    this.addMessages(this.briefingInfo());
     this.emit();
   }
 
   private finishBriefing(): void {
     if (this.phase !== 'besprechung') return;
-    this.rememberSituation();
     this.phase = 'arbeit';
     this.briefingLeftMs = 0;
     this.agreed.clear();
@@ -324,34 +360,107 @@ export class GameSession {
     return null;
   }
 
-  // ─── Lagebild ─────────────────────────────────────────────────
+  // ─── Sicht ────────────────────────────────────────────────────
 
-  private rememberSituation(): void {
-    this.knownCrises.clear();
-    for (const tile of this.grid.all()) {
-      if (tile.crisis) this.knownCrises.set(tile, tile.crisis);
+  /** Sieht eine (nicht ausgefallene) Einheit dieses Feld gerade? */
+  isLive(tile: Tile): boolean {
+    const radius = CONFIG.vision.unitSightRadius;
+    for (const unit of this.units) {
+      if (!unit.tile || unit.disabled) continue;
+      if (unit.tile === tile) return true;
+      if (radius >= 1 && this.grid.neighbors(unit.tile).includes(tile)) return true;
     }
+    return false;
   }
 
-  /** Welche Krise sehen die Spielenden auf diesem Feld? (Schritt b: verzögerte Sicht) */
+  /**
+   * Welche Krise sehen die Spielenden auf diesem Feld?
+   * Felder in Sichtweite von Einheiten sind aktuell, alle anderen zeigen das letzte Lagebild.
+   * Am Spielende wird die tatsächliche Lage aufgedeckt.
+   */
   visibleCrisis(tile: Tile): CrisisType | null {
-    return tile.crisis;
+    if (this.phase === 'ende' || this.isLive(tile)) return tile.crisis;
+    return this.snapshot.get(tile) ?? null;
   }
 
   visibleCrisisCount(): number {
     return this.grid.all().filter((t) => this.visibleCrisis(t) !== null).length;
   }
 
-  // ─── Informationen ────────────────────────────────────────────
+  // ─── Lagebild und Meldungen ───────────────────────────────────
 
-  /** Gemeldet werden die Krisenfelder, die seit der letzten Besprechung neu sind */
-  private briefingInfo(): InfoDraft[] {
-    const hidden = this.grid.all().filter((t) => t.crisis !== null && this.knownCrises.get(t) !== t.crisis);
-    return [
-      situationReport(this.grid, hidden),
-      ...citizenReports(this.grid, hidden),
-      ...unitReports(this.grid, hidden, this.units),
-    ];
+  nextSnapshotAt(): number {
+    return this.nextSnapshotHour;
+  }
+
+  private takeSnapshot(at: number): void {
+    this.snapshot.clear();
+    for (const tile of this.grid.all()) {
+      if (tile.crisis) this.snapshot.set(tile, tile.crisis);
+    }
+    this.lastSnapshotAt = at;
+    this.nextSnapshotHour = at + CONFIG.vision.snapshotEveryHours;
+    this.snapshotCount++;
+  }
+
+  /** Krisenfelder, die das aktuelle Lagebild noch nicht (so) zeigt */
+  private hiddenCrises(): Tile[] {
+    return this.grid.all().filter((t) => t.crisis !== null && this.snapshot.get(t) !== t.crisis);
+  }
+
+  /** Neue Krisenfelder lösen (mit etwas Verzögerung) Meldungen aus */
+  private onNewCrises(tiles: Tile[]): void {
+    for (const tile of tiles) {
+      if (Math.random() < CONFIG.info.citizenChance) {
+        this.scheduledReports.push({
+          at: this.hours + randomBetween(CONFIG.info.citizenDelayHours),
+          kind: 'buerger',
+          tile,
+        });
+      }
+      if (Math.random() < CONFIG.info.leitstelleChance) {
+        this.scheduledReports.push({
+          at: this.hours + randomBetween(CONFIG.info.leitstelleDelayHours),
+          kind: 'leitstelle',
+          tile,
+        });
+      }
+    }
+  }
+
+  /**
+   * Regel: Spieler erhalten während des Spiels zusätzliche Informationen zur Lage.
+   * Erstellt fällige Lagebilder, Lagemeldungen und verzögerte Meldungen.
+   */
+  private updateIntel(): void {
+    let changed = false;
+
+    if (this.hours >= this.nextSnapshotHour - 1e-9) {
+      this.takeSnapshot(this.nextSnapshotHour);
+      changed = true;
+    }
+
+    if (this.hours >= this.nextSituationReportAt - 1e-9) {
+      const since =
+        this.lastSnapshotAt === null ? 'Spielbeginn' : `dem Lagebild von ${formatGameTime(this.lastSnapshotAt)}`;
+      this.addMessages([situationReport(this.grid, this.hiddenCrises(), since)]);
+      this.nextSituationReportAt += CONFIG.vision.snapshotEveryHours;
+      changed = true;
+    }
+
+    const due = this.scheduledReports.filter((r) => r.at <= this.hours);
+    if (due.length > 0) {
+      this.scheduledReports = this.scheduledReports.filter((r) => r.at > this.hours);
+      for (const report of due) {
+        const tile = report.tile;
+        // Überholte Meldungen verwerfen: Krise vorbei oder bereits sichtbar
+        if (!tile.crisis || this.visibleCrisis(tile) === tile.crisis) continue;
+        this.addMessages([report.kind === 'buerger' ? citizenReport(this.grid, tile) : leitstelleReport(tile)]);
+        changed = true;
+      }
+    }
+
+    if (changed) this.emit();
   }
 
   private addMessages(drafts: InfoDraft[]): void {
@@ -563,10 +672,12 @@ export class GameSession {
 
     if (ready.length === 0) return;
 
-    // Neu betroffene Felder beginnen bei 0 %
-    for (const tile of spreadFrom(this.grid, ready)) {
+    // Neu betroffene Felder beginnen bei 0 % und lösen später Meldungen aus
+    const newTiles = spreadFrom(this.grid, ready);
+    for (const tile of newTiles) {
       this.spreadProgress.set(tile, 0);
     }
+    this.onNewCrises(newTiles);
 
     if (this.isLost()) this.finish('verloren');
     else this.emit();

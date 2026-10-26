@@ -1,7 +1,6 @@
 import { CONFIG } from '../config';
 import type { HexGrid } from './HexGrid';
-import { ROLES } from './roles';
-import type { CrisisType, InfoSource, RoleId, Tile, Unit } from './types';
+import type { CrisisType, InfoSource, RoleId, Tile } from './types';
 
 /** Meldung ohne ID und Zeitpunkt. Die Session ergänzt beides */
 export interface InfoDraft {
@@ -27,15 +26,6 @@ function pick<T>(items: T[]): T {
   return items[Math.floor(Math.random() * items.length)];
 }
 
-function shuffle<T>(items: T[]): T[] {
-  const copy = [...items];
-  for (let i = copy.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [copy[i], copy[j]] = [copy[j], copy[i]];
-  }
-  return copy;
-}
-
 /** Teilt die Karte in vier Sektoren */
 function sectorOf(grid: HexGrid, tile: Tile): string {
   const northSouth = tile.row < grid.rows / 2 ? 'Nord' : 'Süd';
@@ -43,12 +33,20 @@ function sectorOf(grid: HexGrid, tile: Tile): string {
   return northSouth + westEast;
 }
 
-/** Stabsleitung: immer korrekt, aber nur grob nach Sektor */
-export function situationReport(grid: HexGrid, hidden: Tile[]): InfoDraft {
-  const base = { role: 'stabsleitung' as RoleId, source: 'lagemeldung' as InfoSource, title: 'Lagemeldung', tile: null };
+/**
+ * Stabsleitung: immer korrekt, aber nur grob nach Sektor.
+ * @param since z. B. "Spielbeginn" oder "dem Lagebild von Tag 1, 06:00 Uhr"
+ */
+export function situationReport(grid: HexGrid, hidden: Tile[], since: string): InfoDraft {
+  const base = {
+    role: 'stabsleitung' as RoleId,
+    source: 'lagemeldung' as InfoSource,
+    title: 'Lagemeldung',
+    tile: null,
+  };
 
   if (hidden.length === 0) {
-    return { ...base, text: 'Seit der letzten Lage wurden keine neuen Krisenfelder gemeldet.' };
+    return { ...base, text: `Seit ${since} wurden keine neuen Krisenfelder gemeldet.` };
   }
 
   const counts = new Map<string, number>();
@@ -57,80 +55,32 @@ export function situationReport(grid: HexGrid, hidden: Tile[]): InfoDraft {
     counts.set(sector, (counts.get(sector) ?? 0) + 1);
   }
   const parts = [...counts].map(([sector, count]) => `${sector}: ${count}`);
-  return { ...base, text: `Neue Krisenfelder seit der letzten Lage: ${hidden.length} (${parts.join(', ')}).` };
+  return { ...base, text: `Seit ${since}: ${hidden.length} neue Krisenfelder (${parts.join(', ')}).` };
 }
 
-/** BuMa: nennt genaue Felder, ist aber manchmal ungenau (dann ein Nachbarfeld) */
-export function citizenReports(grid: HexGrid, hidden: Tile[]): InfoDraft[] {
-  const reports: InfoDraft[] = [];
-
-  for (const tile of shuffle(hidden).slice(0, CONFIG.info.citizenReports)) {
-    let reported = tile;
-    if (Math.random() > CONFIG.info.citizenAccuracy) {
-      const neighbors = grid.neighbors(tile);
-      if (neighbors.length > 0) reported = pick(neighbors);
-    }
-    reports.push({
-      role: 'buma',
-      source: 'buergermeldung',
-      title: 'Bürgermeldung (unbestätigt)',
-      text: `Anwohner melden ${CITIZEN_WORDS[tile.crisis!]} bei Feld (${reported.col}, ${reported.row}).`,
-      tile: reported,
-    });
+/** BuMa: nennt ein genaues Feld, ist aber manchmal ungenau (dann ein Nachbarfeld) */
+export function citizenReport(grid: HexGrid, tile: Tile): InfoDraft {
+  let reported = tile;
+  if (Math.random() > CONFIG.info.citizenAccuracy) {
+    const neighbors = grid.neighbors(tile);
+    if (neighbors.length > 0) reported = pick(neighbors);
   }
-
-  if (reports.length === 0) {
-    reports.push({
-      role: 'buma',
-      source: 'buergermeldung',
-      title: 'Bürgermeldungen',
-      text: 'Keine neuen Bürgermeldungen eingegangen.',
-      tile: null,
-    });
-  }
-  return reports;
+  return {
+    role: 'buma',
+    source: 'buergermeldung',
+    title: 'Bürgermeldung (unbestätigt)',
+    text: `Anwohner melden ${CITIZEN_WORDS[tile.crisis!]} bei Feld (${reported.col}, ${reported.row}).`,
+    tile: reported,
+  };
 }
 
-/** Einsatzleitung: exakte Rückmeldungen, aber nur rund um eingesetzte Einheiten */
-export function unitReports(grid: HexGrid, hidden: Tile[], units: Unit[]): InfoDraft[] {
-  const hiddenSet = new Set(hidden);
-  const reported = new Set<Tile>();
-  const reports: InfoDraft[] = [];
-
-  for (const unit of units) {
-    if (!unit.tile) continue;
-    for (const tile of [unit.tile, ...grid.neighbors(unit.tile)]) {
-      if (!hiddenSet.has(tile) || reported.has(tile)) continue;
-      reported.add(tile);
-      reports.push({
-        role: 'einsatzleitung',
-        source: 'einheitenmeldung',
-        title: `Rückmeldung ${ROLES[unit.role].name} ${unit.number}`,
-        text: `${CRISIS_NAMES[tile.crisis!]} bestätigt bei Feld (${tile.col}, ${tile.row}).`,
-        tile,
-      });
-    }
-  }
-
-  if (reports.length > 0) return reports.slice(0, CONFIG.info.unitReports);
-
-  // Keine Einheit in der Nähe: grober Hinweis der Leitstelle
-  if (hidden.length > 0) {
-    const tile = pick(hidden);
-    return [{
-      role: 'einsatzleitung',
-      source: 'leitstelle',
-      title: 'Leitstelle',
-      text: `Bestätigtes neues Krisenfeld in Zeile ${tile.row}. Genaue Lage unbekannt.`,
-      tile: null,
-    }];
-  }
-
-  return [{
+/** Einsatzleitung: bestätigt, aber nur mit grober Ortsangabe */
+export function leitstelleReport(tile: Tile): InfoDraft {
+  return {
     role: 'einsatzleitung',
-    source: 'einheitenmeldung',
-    title: 'Einheiten',
-    text: 'Keine Rückmeldungen über neue Krisenfelder.',
+    source: 'leitstelle',
+    title: 'Leitstelle',
+    text: `Bestätigtes Krisenfeld (${CRISIS_NAMES[tile.crisis!]}) in Zeile ${tile.row}. Genaue Lage unbekannt.`,
     tile: null,
-  }];
+  };
 }

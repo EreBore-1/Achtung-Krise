@@ -33,6 +33,16 @@ export const CONFIG = {
   /** Ab diesem Anteil an Krisenfeldern ist das Spiel verloren (0.7 = 70 %) */
   lossThreshold: 0.7,
 
+  /** Verzögerte Sicht */
+  vision: {
+    /** Alle wie viele Spielstunden ein neues Lagebild erstellt wird */
+    snapshotEveryHours: 6,
+    /** Sichtweite der Einheiten: 0 = nur das eigene Feld, 1 = auch die direkten Nachbarfelder */
+    unitSightRadius: 1,
+    /** true = schon zu Spielbeginn gibt es ein Lagebild (die Startkrise ist sofort sichtbar) */
+    snapshotAtStart: false,
+  },
+
   units: {
     perRole: 3,
     /** Freischaltung in Spielstunden für Einheit 1, 2 und 3 jeder Rolle */
@@ -68,11 +78,19 @@ export const CONFIG = {
     tileTypes: ['besiedelt'] as TileType[],
     requiredRoles: 2,
   },
-  /** Rollenabhängige Informationen zu Beginn jeder Besprechung */
+  /** Rollenabhängige Meldungen über neue Krisenfelder */
   info: {
-    citizenReports: 2,
+    /** BuMa: Wahrscheinlichkeit, dass Anwohner ein neues Krisenfeld melden */
+    citizenChance: 0.6,
+    /** BuMa: Wahrscheinlichkeit, dass die Meldung das richtige Feld nennt (sonst ein Nachbarfeld) */
     citizenAccuracy: 0.7,
-    unitReports: 3,
+    /** BuMa: Verzögerung in Spielstunden [frühestens, spätestens] */
+    citizenDelayHours: [1, 4] as [number, number],
+    /** Einsatzleitung: Wahrscheinlichkeit einer Leitstellen-Meldung je neuem Krisenfeld */
+    leitstelleChance: 0.4,
+    leitstelleDelayHours: [2, 5] as [number, number],
+    /** Stabsleitung: Lagemeldung so viele Spielstunden nach jedem Lagebild */
+    situationReportOffsetHours: 3,
   },
   /** Einschübe */
   events: {

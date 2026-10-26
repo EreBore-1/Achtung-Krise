@@ -189,7 +189,8 @@ export class MapScene extends Phaser.Scene {
   /** Höchste gelesene Meldungs-ID je Rolle */
   private seenMessages = new Map<RoleId, number>();
   private seenEventCount = 0;
-
+  private seenSnapshotCount = 0;
+  private announcedMessageId = 0;
   // Karte
   private hexes = new Map<Tile, Phaser.GameObjects.Polygon>();
   private icons = new Map<Tile, Phaser.GameObjects.Text>();
@@ -198,6 +199,7 @@ export class MapScene extends Phaser.Scene {
   private spreadGraphics!: Phaser.GameObjects.Graphics;
   private progressGraphics!: Phaser.GameObjects.Graphics;
   private highlightGraphics!: Phaser.GameObjects.Graphics;
+  private sightGraphics!: Phaser.GameObjects.Graphics;
   private hoveredTile: Tile | null = null;
 
   // Kopfzeile
@@ -282,10 +284,14 @@ export class MapScene extends Phaser.Scene {
     computeLayout(this.scale.width, this.scale.height);
     this.session = this.restoredSession ?? new GameSession(this.scenario);
     if (this.lastDay === null) this.lastDay = this.session.day;
+    // Beim (Neu-)Start keine alten Hinweise wiederholen
+    this.seenSnapshotCount = this.session.snapshotCount;
+    this.announcedMessageId = this.latestMessageId();
 
     for (const tile of this.session.grid.all()) {
       this.drawTile(tile);
     }
+    this.sightGraphics = this.add.graphics().setDepth(1.5);
     this.spreadGraphics = this.add.graphics().setDepth(2.2);
     this.progressGraphics = this.add.graphics().setDepth(4);
     this.highlightGraphics = this.add.graphics().setDepth(5);
@@ -878,6 +884,33 @@ export class MapScene extends Phaser.Scene {
     });
   }
 
+  /** Höchste vergebene Meldungs-ID */
+  private latestMessageId(): number {
+    const messages = this.session.messages;
+    return messages.length > 0 ? messages[messages.length - 1].id : 0;
+  }
+
+  /** Felder in Sichtweite von Einheiten sind aktuell: heller Rahmen */
+  private drawSight(): void {
+    const g = this.sightGraphics;
+    g.clear();
+    if (this.session.phase === 'ende') return;
+
+    const points = this.hexPoints();
+    g.lineStyle(Math.max(2, HEX_SIZE * 0.07), 0xffffff, 0.75);
+
+    for (const tile of this.session.grid.all()) {
+      if (!this.session.isLive(tile)) continue;
+      const { x, y } = this.tileToPixel(tile);
+      const left = x - HEX_WIDTH / 2;
+      const top = y - HEX_SIZE;
+      g.beginPath();
+      g.moveTo(left + points[0], top + points[1]);
+      for (let i = 2; i < points.length; i += 2) g.lineTo(left + points[i], top + points[i + 1]);
+      g.closePath();
+      g.strokePath();
+    }
+  }
   private unreadCount(role: RoleId): number {
     const seen = this.seenMessages.get(role) ?? 0;
     return this.session.messagesFor(role).filter((m) => m.id > seen).length;
@@ -904,6 +937,23 @@ export class MapScene extends Phaser.Scene {
     if (!inBriefing) this.markerTool = null;
     if (this.selectedUnit?.disabled) this.selectedUnit = null;
 
+    // Neues Lagebild
+    if (session.snapshotCount !== this.seenSnapshotCount) {
+      this.seenSnapshotCount = session.snapshotCount;
+      if (session.lastSnapshotAt !== null) {
+        this.showMessage(`🗺️ Neues Lagebild (${formatClock(session.lastSnapshotAt)}): Die Karte zeigt jetzt diesen Stand.`, false, 5000);
+      }
+    }
+
+    // Neue Meldungen während der laufenden Zeit (Einschübe haben ein eigenes Banner)
+    const latest = this.latestMessageId();
+    if (latest > this.announcedMessageId) {
+      const fresh = session.messages.filter((m) => m.id > this.announcedMessageId && m.source !== 'einschub');
+      this.announcedMessageId = latest;
+      const roles = [...new Set(fresh.map((m) => ROLES[m.role].name))];
+      if (roles.length > 0) this.showMessage(`📨 Neue Meldung für ${roles.join(', ')}`, false, 5000);
+    }
+
     // Neuer Tag: Hinweis anzeigen
     if (this.lastDay !== null && session.day !== this.lastDay) {
       this.lastDay = session.day;
@@ -913,7 +963,7 @@ export class MapScene extends Phaser.Scene {
       this.showMessage(parts.join('  ·  '), false, 6000);
     }
 
-    // Neuer Einschub: Banner anzeigen (hat Vorrang vor dem Tageshinweis)
+    // Neuer Einschub: Banner anzeigen (hat Vorrang vor allen anderen Hinweisen)
     if (session.eventCount !== this.seenEventCount) {
       this.seenEventCount = session.eventCount;
       if (session.lastEventRole) {
@@ -950,15 +1000,18 @@ export class MapScene extends Phaser.Scene {
     }
 
     this.layoutUnitTokens();
+    this.drawSight();
     this.drawProgressBars();
 
-    // Kopfzeile links: Tag und Szenario
+    // Kopfzeile links: Tag, Szenario und Stand des Lagebilds
+    const snapshotInfo = session.lastSnapshotAt === null ? 'noch keins' : formatClock(session.lastSnapshotAt);
     this.statusText.setText(
-      `Tag ${session.day}/${CONFIG.maxDays}  |  Szenario: ${SCENARIO_NAMES[session.scenario]}`
+      `Tag ${session.day}/${CONFIG.maxDays}  |  Szenario: ${SCENARIO_NAMES[session.scenario]}  |  ` +
+        `🗺️ Lagebild ${snapshotInfo} · nächstes ${formatClock(session.nextSnapshotAt())}`
     );
     this.updatePhaseText();
 
-    // Kopfzeile rechts: Ressourcen und Krisenstand
+    // Kopfzeile rechts: Ressourcen und bekannter Krisenstand
     const total = session.grid.all().length;
     const count = session.visibleCrisisCount();
     const percent = Math.round((count / total) * 100);
@@ -966,7 +1019,9 @@ export class MapScene extends Phaser.Scene {
     this.resourceText.setText(
       `📦 ${session.resources} Ressourcen  ·  Nachschub: Tag ${session.nextResupplyDay()}`
     );
-    this.crisisText.setText(`Krisenfelder: ${count}/${total} (${percent} %)  ·  Niederlage ab ${threshold} %`);
+    this.crisisText.setText(
+      `${session.phase === 'ende' ? 'Krisen' : 'Bekannte Krisen'}: ${count}/${total} (${percent} %) · Niederlage ab ${threshold} %`
+    );
 
     this.refreshPanel();
 
@@ -978,7 +1033,6 @@ export class MapScene extends Phaser.Scene {
 
     if (this.hoveredTile) this.updateInfo(this.hoveredTile);
   }
-
   private updatePhaseText(): void {
     const session = this.session;
     if (session.phase === 'besprechung') {
@@ -1265,14 +1319,22 @@ export class MapScene extends Phaser.Scene {
   private updateInfo(tile: Tile): void {
     const session = this.session;
     const crisis = session.visibleCrisis(tile);
+    const live = session.isLive(tile);
     let text =
       `Feld (${tile.col}, ${tile.row})  |  ${TILE_NAMES[tile.type]}  |  ` +
       `Krise: ${crisis ? CRISIS_NAMES[crisis] : 'keine'}`;
 
+    // Woher stammt die Information?
+    if (session.phase !== 'ende') {
+      const stand = session.lastSnapshotAt === null ? 'kein Lagebild' : `Stand ${formatClock(session.lastSnapshotAt)}`;
+      text += live ? '  |  👁️ aktuell' : `  |  🗺️ ${stand}`;
+    }
+
     if (crisis) {
       const required = session.requiredRoles(tile);
       text += `  |  Benötigt ${required} ${required === 1 ? 'Rolle' : 'Rollen'}`;
-      text += `  |  Ausbreitung in ${Math.ceil(session.hoursUntilSpread(tile))} Std.`;
+      // Die Ausbreitung ist nur bei Feldern in Sichtweite bekannt
+      if (live && tile.crisis) text += `  |  Ausbreitung in ${Math.ceil(session.hoursUntilSpread(tile))} Std.`;
       const progress = session.progressOf(tile);
       if (progress > 0) text += `  |  Bearbeitung ${Math.floor(progress * 100)} %`;
     }
@@ -1355,6 +1417,10 @@ export class MapScene extends Phaser.Scene {
    * Ausbreitungsring um jedes Krisensymbol (gelb, kurz vor der Ausbreitung rot)
    * und Bearbeitungsbalken am unteren Feldrand (rot = blockiert)
    */
+  /**
+   * Ausbreitungsring um Krisensymbole in Sichtweite (gelb, kurz vor der Ausbreitung rot)
+   * und Bearbeitungsbalken am unteren Feldrand (rot = blockiert)
+   */
   private drawProgressBars(): void {
     const g = this.progressGraphics;
     const sg = this.spreadGraphics;
@@ -1368,19 +1434,21 @@ export class MapScene extends Phaser.Scene {
       if (!this.session.visibleCrisis(tile)) continue;
       const { x, y } = this.tileToPixel(tile);
 
-      // Ausbreitung
-      const spread = this.session.spreadProgressOf(tile);
-      sg.lineStyle(ringWidth, 0x000000, 0.35).strokeCircle(x, y, radius);
-      if (spread > 0) {
-        sg.lineStyle(ringWidth, spread > 0.75 ? 0xff4d4d : 0xffd166, 1);
-        sg.beginPath();
-        sg.arc(x, y, radius, -Math.PI / 2, -Math.PI / 2 + spread * Math.PI * 2);
-        sg.strokePath();
+      // Ausbreitung: nur bekannt, wenn eine Einheit das Feld sieht
+      if (tile.crisis && this.session.isLive(tile)) {
+        const spread = this.session.spreadProgressOf(tile);
+        sg.lineStyle(ringWidth, 0x000000, 0.35).strokeCircle(x, y, radius);
+        if (spread > 0) {
+          sg.lineStyle(ringWidth, spread > 0.75 ? 0xff4d4d : 0xffd166, 1);
+          sg.beginPath();
+          sg.arc(x, y, radius, -Math.PI / 2, -Math.PI / 2 + spread * Math.PI * 2);
+          sg.strokePath();
+        }
       }
 
       // Bearbeitung
       const status = this.session.processingStatus(tile);
-      if (status === 'keine-einheiten') continue;
+      if (status === 'keine-krise' || status === 'keine-einheiten') continue;
 
       const width = HEX_SIZE * 0.7;
       const height = Math.max(5, HEX_SIZE * 0.12);
