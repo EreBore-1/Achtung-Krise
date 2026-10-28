@@ -1,4 +1,5 @@
 import Phaser from 'phaser';
+import type { EndReason } from '../model/GameStats';
 import { CONFIG } from '../config';
 import { GameSession, formatClock, formatGameTime } from '../model/GameSession';
 import { ROLES, ROLE_ORDER } from '../model/roles';
@@ -116,7 +117,10 @@ const MARKER_INFO: Record<MarkerType, { icon: string; name: string }> = {
 };
 
 const MARKER_ORDER: MarkerType[] = ['gefahr', 'prioritaet', 'einheit', 'erledigt'];
-
+const END_REASONS: Record<EndReason, string> = {
+  'alle-krisen-geloest': 'Alle Krisenfelder wurden bearbeitet.',
+  zeitlimit: `Die Lage wurde ${CONFIG.maxDays} Tage lang unter Kontrolle gehalten.`,
+  krisenschwelle: 'Zu viele Felder sind Krisenfelder: Die Niederlageschwelle wurde erreicht.',};
 const SOURCE_INFO: Record<InfoSource, { icon: string; color: string }> = {
   lagemeldung: { icon: '📡', color: '#f9ca24' },
   buergermeldung: { icon: '🏘️', color: '#e056fd' },
@@ -246,6 +250,10 @@ export class MapScene extends Phaser.Scene {
   // Endbildschirm
   private endOverlay!: Phaser.GameObjects.Container;
   private endTitle!: Phaser.GameObjects.Text;
+  private endSubtitle!: Phaser.GameObjects.Text;
+  private endStats!: Phaser.GameObjects.Text;
+  /** Taste K: Auswertung ausblenden, um die Karte anzusehen */
+  private endOverlayHidden = false;
 
   constructor() {
     super('MapScene');
@@ -278,6 +286,7 @@ export class MapScene extends Phaser.Scene {
     this.checklistRows = [];
     this.messageSlots = [];
     this.messageTimer = undefined;
+    this.endOverlayHidden = false;
   }
 
   create(): void {
@@ -314,8 +323,10 @@ export class MapScene extends Phaser.Scene {
   }
 
   /** Läuft jeden Frame */
+ /** Läuft jeden Frame */
   update(_time: number, delta: number): void {
-    this.session.update(delta);
+    // Lange Aussetzer (z. B. durch ein Eingabe- oder Rückfragefenster) nicht als Spielzeit zählen
+    this.session.update(Math.min(delta, 250));
     this.updateLive();
     this.drawProgressBars();
     if (this.hoveredTile) this.updateInfo(this.hoveredTile);
@@ -395,11 +406,12 @@ export class MapScene extends Phaser.Scene {
       })
       .setOrigin(1, 0);
 
-    this.add.text(
+
+     this.add.text(
       16,
       HELP_LINE_Y,
       '[1] [2] [3] Rolle    [L] Ansicht    [B] Besprechung    [Esc] Abbrechen    ' +
-        `[N] +${CONFIG.time.testSkipHours} Std. / Besprechung beenden (Test)    [S] Szenario    [R] Neues Spiel    [F11] Vollbild`,
+        `[N] +${CONFIG.time.testSkipHours} Std. (Test)    [P] Protokoll    [R] Neustart    [M] Menü    [F11] Vollbild`,
       { fontSize: '13px', color: '#aaaaaa' }
     );
   }
@@ -643,16 +655,68 @@ export class MapScene extends Phaser.Scene {
   private createEndOverlay(): void {
     const width = this.scale.width;
     const height = this.scale.height;
+    const boxWidth = 580;
+    const boxHeight = 430;
+    const left = (width - boxWidth) / 2;
+    const top = (height - boxHeight) / 2;
 
-    const background = this.add.rectangle(0, 0, width, height, 0x000000, 0.65).setOrigin(0);
+    // Halbtransparent, damit die aufgedeckte Lage erkennbar bleibt. Fängt Klicks auf die Karte ab
+    const background = this.add.rectangle(0, 0, width, height, 0x000000, 0.5).setOrigin(0).setInteractive();
+    const box = this.add
+      .rectangle(left, top, boxWidth, boxHeight, 0x22223a, 0.96)
+      .setOrigin(0)
+      .setStrokeStyle(2, 0x55557a);
+
     this.endTitle = this.add
-      .text(width / 2, height / 2 - 30, '', { fontSize: '64px', fontStyle: 'bold' })
-      .setOrigin(0.5);
-    const hint = this.add
-      .text(width / 2, height / 2 + 40, '[R] Neues Spiel', { fontSize: '22px', color: '#ffffff' })
-      .setOrigin(0.5);
+      .text(width / 2, top + 22, '', { fontSize: '52px', fontStyle: 'bold' })
+      .setOrigin(0.5, 0);
+    this.endSubtitle = this.add
+      .text(width / 2, top + 88, '', {
+        fontSize: '18px',
+        color: '#ffffff',
+        align: 'center',
+        lineSpacing: 6,
+        wordWrap: { width: boxWidth - 40 },
+      })
+      .setOrigin(0.5, 0);
+    this.endStats = this.add.text(left + 36, top + 160, '', {
+      fontSize: '16px',
+      color: '#dddddd',
+      lineSpacing: 12,
+      wordWrap: { width: boxWidth - 72 },
+    });
 
-    this.endOverlay = this.add.container(0, 0, [background, this.endTitle, hint]);
+    // Knöpfe nebeneinander zentrieren
+    const buttonY = top + boxHeight - 80;
+    const buttons = [
+      this.makeButton(0, buttonY, '📥 Spielprotokoll (JSON)', () => this.downloadReport()),
+      this.makeButton(0, buttonY, '🔄 Nochmal [R]', () => this.scene.restart({ scenario: this.scenario })),
+      this.makeButton(0, buttonY, '🏠 Hauptmenü [M]', () => this.goToMenu()),
+    ];
+    const gap = 10;
+    const total = buttons.reduce((sum, b) => sum + b.width, 0) + gap * (buttons.length - 1);
+    let x = width / 2 - total / 2;
+    for (const button of buttons) {
+      button.setX(x);
+      x += button.width + gap;
+    }
+
+    const hint = this.add
+      .text(width / 2, top + boxHeight - 30, '[K] Auswertung ausblenden und tatsächliche Lage auf der Karte ansehen', {
+        fontSize: '13px',
+        color: '#999999',
+      })
+      .setOrigin(0.5, 0);
+
+    this.endOverlay = this.add.container(0, 0, [
+      background,
+      box,
+      this.endTitle,
+      this.endSubtitle,
+      this.endStats,
+      ...buttons,
+      hint,
+    ]);
     this.endOverlay.setDepth(10).setVisible(false);
   }
 
@@ -669,9 +733,12 @@ export class MapScene extends Phaser.Scene {
     keyboard.on('keydown-ESC', () => this.cancelSelection());
     keyboard.on('keydown-N', () => this.session.skipForward());
     keyboard.on('keydown-R', () => this.scene.restart({ scenario: this.scenario }));
-    keyboard.on('keydown-S', () => {
-      const other: Scenario = this.scenario === 'waldbrand' ? 'hochwasser' : 'waldbrand';
-      this.scene.restart({ scenario: other });
+    keyboard.on('keydown-M', () => this.goToMenu());
+    keyboard.on('keydown-P', () => this.downloadReport());
+    keyboard.on('keydown-K', () => {
+      if (!this.session.result) return;
+      this.endOverlayHidden = !this.endOverlayHidden;
+      this.endOverlay.setVisible(!this.endOverlayHidden);
     });
   }
 
@@ -883,7 +950,63 @@ export class MapScene extends Phaser.Scene {
       onComplete: () => g.clear(),
     });
   }
+/** Auswertungsbildschirm am Spielende befüllen */
+  private updateEndOverlay(): void {
+    const session = this.session;
+    if (!session.result) {
+      this.endOverlay.setVisible(false);
+      return;
+    }
 
+    const s = session.stats.summary();
+    const won = session.result === 'gewonnen';
+    this.endTitle.setText(won ? 'GEWONNEN' : 'VERLOREN').setColor(won ? '#7bed9f' : '#ff6b6b');
+
+    let duration = `nach ${s.days} ${s.days === 1 ? 'Tag' : 'Tagen'}`;
+    if (s.hours > 0) duration += ` und ${s.hours} ${s.hours === 1 ? 'Stunde' : 'Stunden'}`;
+    this.endSubtitle.setText(`${duration}\n${s.reason ? END_REASONS[s.reason] : ''}`);
+
+    const lines = [
+      `📦 Verbrauchte Ressourcen: ${s.resourcesSpent}  (Bewegung ${s.spentMove} · Bearbeitung ${s.spentProcessing})`,
+    ];
+    if (s.resourcesLost > 0) lines.push(`      zusätzlich ${s.resourcesLost} durch Einschübe verloren`);
+    lines.push(
+      `🔥 Höchststand an Krisenfeldern: ${s.peakCount} (${s.peakPercent} %) am ${formatGameTime(s.peakHours)}`,
+      `✅ Gelöste Krisenfelder: ${s.resolved} von ${s.created} entstandenen`,
+      `🗣️ Besprechungen: ${s.briefings} (zusammen ${formatTime(s.briefingSeconds * 1000)} Min.)`
+    );
+    this.endStats.setText(lines.join('\n'));
+
+    this.endOverlay.setVisible(!this.endOverlayHidden);
+  }
+
+  /** Spielprotokoll als JSON-Datei herunterladen (auch während des Spiels möglich) */
+  private downloadReport(): void {
+    const json = JSON.stringify(this.session.stats.toJSON(), null, 2);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+
+    const now = new Date();
+    const pad = (n: number) => n.toString().padStart(2, '0');
+    const stamp =
+      `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_` +
+      `${pad(now.getHours())}-${pad(now.getMinutes())}`;
+
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `achtung-krise_${stamp}_${this.session.scenario}.json`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+    this.showMessage('📥 Spielprotokoll gespeichert (Ordner „Downloads").');
+  }
+
+  private goToMenu(): void {
+    if (this.session.phase !== 'ende' && !window.confirm('Laufendes Spiel abbrechen und zum Hauptmenü wechseln?')) {
+      return;
+    }
+    this.scene.start('MenuScene', { scenario: this.scenario });
+  }
   /** Höchste vergebene Meldungs-ID */
   private latestMessageId(): number {
     const messages = this.session.messages;
@@ -1025,11 +1148,7 @@ export class MapScene extends Phaser.Scene {
 
     this.refreshPanel();
 
-    if (session.result) {
-      const won = session.result === 'gewonnen';
-      this.endTitle.setText(won ? 'GEWONNEN' : 'VERLOREN').setColor(won ? '#7bed9f' : '#ff6b6b');
-      this.endOverlay.setVisible(true);
-    }
+this.updateEndOverlay();
 
     if (this.hoveredTile) this.updateInfo(this.hoveredTile);
   }

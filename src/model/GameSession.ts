@@ -1,12 +1,17 @@
 import { CONFIG } from '../config';
 import { generateMap } from './MapGenerator';
 import { clearCrisis, crisisCount, spreadFrom, startInitialCrisis, startRandomCrisis } from './CrisisSystem';
+import { GameStats, type BriefingEnd, type EndReason } from './GameStats';
 import type { HexGrid } from './HexGrid';
 import { CRISIS_NAMES, citizenReport, leitstelleReport, situationReport, type InfoDraft } from './InfoSystem';
 import { ROLES, ROLE_ORDER } from './roles';
+import { HOURS_PER_DAY, formatGameTime } from './time';
 import type {
   ChecklistItem, CrisisType, GameResult, InfoMessage, Marker, MarkerType, Phase, RoleId, Scenario, Tile, Unit,
 } from './types';
+
+// Die Zeitformatierung liegt jetzt in time.ts. Sie wird hier weiter exportiert, damit bestehende Imports funktionieren
+export { formatClock, formatGameTime } from './time';
 
 /** null = Aktion erfolgreich, Text = Grund, warum die Aktion nicht möglich ist */
 export type ActionError = string | null;
@@ -29,21 +34,6 @@ interface ScheduledReport {
   tile: Tile;
 }
 
-const HOURS_PER_DAY = 24;
-
-/** Uhrzeit in 10-Minuten-Schritten, z. B. "06:30 Uhr" */
-export function formatClock(hours: number): string {
-  const inDay = ((hours % HOURS_PER_DAY) + HOURS_PER_DAY) % HOURS_PER_DAY;
-  const h = Math.floor(inDay);
-  const m = Math.floor(((inDay - h) * 60) / 10) * 10;
-  return `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')} Uhr`;
-}
-
-/** Tag und Uhrzeit, z. B. "Tag 2, 06:30 Uhr" */
-export function formatGameTime(hours: number): string {
-  return `Tag ${Math.floor(hours / HOURS_PER_DAY) + 1}, ${formatClock(hours)}`;
-}
-
 function randomBetween([min, max]: [number, number]): number {
   return min + Math.random() * (max - min);
 }
@@ -57,6 +47,8 @@ export class GameSession {
   readonly grid: HexGrid;
   readonly scenario: Scenario;
   readonly units: Unit[] = [];
+  /** Kennzahlen für Auswertung und Spielprotokoll */
+  readonly stats: GameStats;
 
   /** Vergangene Spielstunden seit Spielbeginn (0 = Tag 1, 00:00 Uhr) */
   hours = 0;
@@ -118,7 +110,10 @@ export class GameSession {
     this.grid = generateMap(CONFIG.map.cols, CONFIG.map.rows);
     // Regel: Das Spiel beginnt mit der doppelten Anzahl an Gemeinschafts-Ressourcen wie Spieler
     this.resources = CONFIG.resources.startPerPlayer * ROLE_ORDER.length;
+    this.stats = new GameStats(scenario, this.grid.all().length, this.resources, () => this.hours);
+
     const startTile = startInitialCrisis(this.grid, scenario);
+    if (startTile) this.stats.crisisCreated(startTile, 'start');
     this.createUnits();
 
     // Verzögerte Sicht: erstes Lagebild sofort oder nach einem Intervall
@@ -133,6 +128,7 @@ export class GameSession {
         citizenReport(this.grid, startTile),
         leitstelleReport(startTile),
       ]);
+      this.stats.reported(startTile);
     }
 
     this.planEvent();
@@ -175,19 +171,21 @@ export class GameSession {
 
   /** Wird jeden Frame mit der vergangenen echten Zeit aufgerufen */
   update(deltaMs: number): void {
+    if (this.phase === 'ende') return;
+    this.stats.addRealTime(deltaMs);
+
     if (this.phase === 'besprechung') {
       // Spielzeit steht still, nur der Besprechungs-Timer läuft
       this.briefingLeftMs -= deltaMs;
-      if (this.briefingLeftMs <= 0) this.finishBriefing();
+      if (this.briefingLeftMs <= 0) this.finishBriefing('zeit');
       return;
     }
-    if (this.phase !== 'arbeit') return;
     this.advance(deltaMs / 1000 / CONFIG.time.secondsPerHour);
   }
 
   /** Taste N (Test): Besprechung beenden bzw. Spielzeit vorspulen */
   skipForward(): void {
-    if (this.phase === 'besprechung') this.finishBriefing();
+    if (this.phase === 'besprechung') this.finishBriefing('test');
     else if (this.phase === 'arbeit') this.advance(CONFIG.time.testSkipHours);
   }
 
@@ -230,6 +228,7 @@ export class GameSession {
     }
     if (this.phase !== 'arbeit') return;
 
+    this.checkDiscoveries();
     this.updateIntel();
   }
 
@@ -256,16 +255,19 @@ export class GameSession {
   private startNewDay(): void {
     // Regel: Das Spiel ist gewonnen, wenn der vorgegebene Tag erreicht wurde
     if (this.day >= CONFIG.maxDays) {
-      this.finish(this.isLost() ? 'verloren' : 'gewonnen');
+      const lost = this.isLost();
+      this.finish(lost ? 'verloren' : 'gewonnen', lost ? 'krisenschwelle' : 'zeitlimit');
       return;
     }
 
     this.day++;
+    this.stats.logAction('neuer-tag', `Tag ${this.day}`);
 
     this.resuppliedToday = 0;
     if (this.day % CONFIG.resources.resupplyEveryDays === 0) {
       this.resources += CONFIG.resources.resupplyAmount;
       this.resuppliedToday = CONFIG.resources.resupplyAmount;
+      this.stats.resourcesGained('nachschub', CONFIG.resources.resupplyAmount);
     }
 
     this.unlockedToday = this.units.filter((u) => Math.abs(u.availableAt - this.hours) < 1e-6).length;
@@ -283,9 +285,11 @@ export class GameSession {
     this.eventAtHour = this.dayStartHour(this.day) + HOURS_PER_DAY * share;
   }
 
-  private finish(result: GameResult): void {
+  private finish(result: GameResult, reason: EndReason): void {
+    if (this.phase === 'ende') return;
     this.result = result;
     this.phase = 'ende';
+    this.stats.finished(result, reason);
     this.emit();
   }
 
@@ -323,14 +327,16 @@ export class GameSession {
     this.briefingLeftMs = CONFIG.briefing.seconds * 1000;
     this.lastBriefingAt = this.hours;
     this.agreed.clear();
+    this.stats.briefingStarted();
     this.emit();
   }
 
-  private finishBriefing(): void {
+  private finishBriefing(reason: BriefingEnd): void {
     if (this.phase !== 'besprechung') return;
     this.phase = 'arbeit';
     this.briefingLeftMs = 0;
     this.agreed.clear();
+    this.stats.briefingEnded(reason);
     this.emit();
   }
 
@@ -341,7 +347,7 @@ export class GameSession {
     if (this.agreed.has(role)) this.agreed.delete(role);
     else this.agreed.add(role);
 
-    if (this.agreed.size === ROLE_ORDER.length) this.finishBriefing();
+    if (this.agreed.size === ROLE_ORDER.length) this.finishBriefing('zustimmung');
     else this.emit();
   }
 
@@ -356,7 +362,7 @@ export class GameSession {
   /** Regel: Die Stabsleitung kann die Besprechung beenden */
   endBriefing(role: RoleId): ActionError {
     if (role !== 'stabsleitung') return 'Nur die Stabsleitung kann die Besprechung beenden.';
-    this.finishBriefing();
+    this.finishBriefing('stabsleitung');
     return null;
   }
 
@@ -387,6 +393,13 @@ export class GameSession {
     return this.grid.all().filter((t) => this.visibleCrisis(t) !== null).length;
   }
 
+  /** Statistik: Krisen, die eine Einheit gerade erstmals sieht, gelten als entdeckt */
+  private checkDiscoveries(): void {
+    for (const tile of this.stats.undiscovered()) {
+      if (this.isLive(tile)) this.stats.discover(tile, 'einheit');
+    }
+  }
+
   // ─── Lagebild und Meldungen ───────────────────────────────────
 
   nextSnapshotAt(): number {
@@ -401,6 +414,9 @@ export class GameSession {
     this.lastSnapshotAt = at;
     this.nextSnapshotHour = at + CONFIG.vision.snapshotEveryHours;
     this.snapshotCount++;
+
+    for (const tile of this.snapshot.keys()) this.stats.discover(tile, 'lagebild');
+    this.stats.logAction('lagebild', `${this.snapshot.size} Krisenfelder sichtbar`);
   }
 
   /** Krisenfelder, die das aktuelle Lagebild noch nicht (so) zeigt */
@@ -456,6 +472,7 @@ export class GameSession {
         // Überholte Meldungen verwerfen: Krise vorbei oder bereits sichtbar
         if (!tile.crisis || this.visibleCrisis(tile) === tile.crisis) continue;
         this.addMessages([report.kind === 'buerger' ? citizenReport(this.grid, tile) : leitstelleReport(tile)]);
+        this.stats.reported(tile);
         changed = true;
       }
     }
@@ -485,6 +502,10 @@ export class GameSession {
       tile = startRandomCrisis(this.grid, crisis);
       if (tile) break;
     }
+    if (tile) {
+      this.stats.crisisCreated(tile, 'einschub');
+      this.stats.reported(tile);
+    }
     const where = tile
       ? `Neue Krise: ${CRISIS_NAMES[tile.crisis!]} bei Feld (${tile.col}, ${tile.row}).`
       : 'Es konnte keine neue Krise entstehen.';
@@ -498,6 +519,7 @@ export class GameSession {
     if (kind === 'material') {
       const loss = Math.min(this.resources, CONFIG.events.resourceLoss);
       this.resources -= loss;
+      this.stats.resourcesLost(loss);
       draft = {
         role: 'stabsleitung',
         source: 'einschub',
@@ -528,10 +550,11 @@ export class GameSession {
     }
 
     this.addMessages([draft]);
+    this.stats.eventTriggered(draft.title, draft.text);
     this.eventCount++;
     this.lastEventRole = draft.role;
 
-    if (this.isLost()) this.finish('verloren');
+    if (this.isLost()) this.finish('verloren', 'krisenschwelle');
     else this.emit();
   }
 
@@ -571,6 +594,8 @@ export class GameSession {
 
     this.resources -= cost;
     unit.tile = target;
+    this.stats.resourcesSpent('bewegung', cost);
+    this.stats.unitMoved(unit.role, unit.number, target);
     this.emit();
     return null;
   }
@@ -616,6 +641,8 @@ export class GameSession {
       if (!this.paid.has(tile)) {
         this.resources -= CONFIG.resources.processingCost;
         this.paid.add(tile);
+        this.stats.resourcesSpent('bearbeitung', CONFIG.resources.processingCost);
+        this.stats.processingStarted(tile);
         changed = true;
       }
 
@@ -624,6 +651,7 @@ export class GameSession {
       const value = this.progressOf(tile) + (dh * speed) / CONFIG.units.processingHours;
 
       if (value >= 1) {
+        this.stats.crisisResolved(tile);
         clearCrisis(tile);
         this.progress.delete(tile);
         this.paid.delete(tile);
@@ -635,7 +663,7 @@ export class GameSession {
       }
     }
 
-    if (resolvedAny && crisisCount(this.grid) === 0) this.finish('gewonnen');
+    if (resolvedAny && crisisCount(this.grid) === 0) this.finish('gewonnen', 'alle-krisen-geloest');
     else if (changed) this.emit();
   }
 
@@ -676,10 +704,11 @@ export class GameSession {
     const newTiles = spreadFrom(this.grid, ready);
     for (const tile of newTiles) {
       this.spreadProgress.set(tile, 0);
+      this.stats.crisisCreated(tile, 'ausbreitung');
     }
     this.onNewCrises(newTiles);
 
-    if (this.isLost()) this.finish('verloren');
+    if (this.isLost()) this.finish('verloren', 'krisenschwelle');
     else this.emit();
   }
 
@@ -711,9 +740,11 @@ export class GameSession {
     const index = this.messages.findIndex((m) => m.id === messageId && m.role === 'stabsleitung');
     if (index === -1) return 'Meldung nicht gefunden.';
 
-    this.messages.splice(index, 1);
+    const [message] = this.messages.splice(index, 1);
     this.markAbilityUsed('stabsleitung');
     this.resources += CONFIG.abilities.reinforcementAmount;
+    this.stats.abilityUsed('stabsleitung', `Meldung „${message.title}" getauscht`);
+    this.stats.resourcesGained('verstaerkung', CONFIG.abilities.reinforcementAmount);
     this.emit();
     return null;
   }
@@ -725,6 +756,7 @@ export class GameSession {
 
     this.markAbilityUsed('buma');
     this.thresholdBonus += CONFIG.abilities.informThresholdBonus;
+    this.stats.abilityUsed('buma', `Niederlage ab ${Math.round(this.lossThreshold() * 100)} %`);
     this.emit();
     return null;
   }
@@ -743,6 +775,7 @@ export class GameSession {
       unit.coordinated = true;
       unit.coordinatedUntil = this.hours + CONFIG.units.coordinationHours;
     }
+    this.stats.abilityUsed('einsatzleitung', `Feld (${tile.col}, ${tile.row}), ${units.length} Einheiten`);
     this.emit();
     return null;
   }
@@ -757,8 +790,13 @@ export class GameSession {
   toggleMarker(tile: Tile, type: MarkerType, role: RoleId): ActionError {
     if (this.phase !== 'besprechung') return 'Markierungen können nur in der Besprechung gesetzt werden.';
 
-    if (this.markers.get(tile)?.type === type) this.markers.delete(tile);
-    else this.markers.set(tile, { type, role });
+    if (this.markers.get(tile)?.type === type) {
+      this.markers.delete(tile);
+      this.stats.markerChanged(tile, type, role, false);
+    } else {
+      this.markers.set(tile, { type, role });
+      this.stats.markerChanged(tile, type, role, true);
+    }
     this.emit();
     return null;
   }
@@ -771,6 +809,7 @@ export class GameSession {
     if (cleaned.length === 0) return 'Die Aufgabe darf nicht leer sein.';
 
     this.checklist.push({ id: this.nextChecklistId++, text: cleaned, done: false, role });
+    this.stats.checklistAdded(role, cleaned);
     this.emit();
     return null;
   }
@@ -783,6 +822,7 @@ export class GameSession {
     if (!item) return 'Aufgabe nicht gefunden.';
 
     item.done = !item.done;
+    this.stats.checklistToggled(item.done, item.text);
     this.emit();
     return null;
   }

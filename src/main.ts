@@ -1,4 +1,5 @@
 import Phaser from 'phaser';
+import { MenuScene } from './scenes/MenuScene';
 import { MapScene } from './scenes/MapScene';
 
 /** Darunter wird das Spiel verkleinert statt abgeschnitten */
@@ -28,7 +29,8 @@ const game = new Phaser.Game({
     mode: Phaser.Scale.FIT,
     autoCenter: Phaser.Scale.CENTER_BOTH,
   },
-  scene: [MapScene],
+  // Die erste Szene in der Liste startet automatisch
+  scene: [MenuScene, MapScene],
 });
 
 // Bei Größenänderung kurz warten, bis das Ziehen am Fensterrand beendet ist

@@ -31,7 +31,7 @@ export const CONFIG = {
     perTile: 1,
   },
   /** Ab diesem Anteil an Krisenfeldern ist das Spiel verloren (0.7 = 70 %) */
-  lossThreshold: 0.7,
+  lossThreshold: 0.6,
 
   /** Verzögerte Sicht */
   vision: {
@@ -63,7 +63,7 @@ export const CONFIG = {
     processingCost: 1,
     /** Alle wie viele Tage um 0:00 Uhr Nachschub kommt (2 = Tag 2, 4, 6 …) */
     resupplyEveryDays: 2,
-    resupplyAmount: 3,
+    resupplyAmount: 4,
   },
   abilities: {
     /** Abklingzeit aller Fähigkeiten in Spielstunden */
